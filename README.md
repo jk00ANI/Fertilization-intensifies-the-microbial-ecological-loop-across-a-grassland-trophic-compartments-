@@ -1,1 +1,2 @@
-# Fertilization-intensifies-the-microbial-ecological-loop-across-a-grassland-trophic-compartments-
+# Fertilization intensifies the microbial ecological loop across grassland trophic compartments
+Here we provide the R scripts used for the metagenome analysis of the article entitled "Fertilization intensifies the microbial ecological loop across grassland trophic compartments". We investigated the impact of different organic fertilizers on the microbiome of grassland trophic compartments by targeting soil, plants, and animals, wherein potential reciprocity between connected compartments in terms of microbiome composition and functional changes was studied. 
