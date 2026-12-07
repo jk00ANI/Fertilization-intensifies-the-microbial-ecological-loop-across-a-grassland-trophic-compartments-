@@ -1,0 +1,1765 @@
+## =============================================================================
+## Fertilization regime effects on multi-compartment MAG communities
+## Sections:
+##  0  Setup: packages, paths, data, factors, colours
+##  1  QC + alpha diversity
+##  2  Beta diversity (Aitchison, weighted UniFrac)
+##  3  MaAsLin3 (abundance model)
+##  4  Taxonomic cross-compartment Procrustes
+##  5  SEM: community composition
+##  6  Functional beta diversity (KEGG Level2/Level3, RLQ, redundancy counts)
+##  7  Procrustes: community composition -> function (within compartment)
+##  8  Procrustes: functional cross-compartment + p-value audit
+##  9  SEM: community composition + function
+## 10  Functional redundancy (CWM, FR, DRQ, figures A-C)
+## 11  MaAsLin3 + functional redundancy
+## =============================================================================
+
+## =============================================================================
+## 0. SETUP
+## =============================================================================
+set.seed(060326)
+
+library(phyloseq); library(vegan); library(ape); library(ade4)
+library(lme4); library(lmerTest); library(emmeans); library(piecewiseSEM)
+library(maaslin3)
+library(tidyverse)          # dplyr, tidyr, tibble, purrr, readr, stringr, ggplot2
+library(broom); library(broom.mixed)
+library(ggrepel); library(ggpubr); library(patchwork); library(ggnewscale)
+library(ggtree); library(RColorBrewer); library(scales)
+library(cluster); library(compositions)
+# ggtern is loaded in Section 10 only (it masks ggplot2 functions)
+
+setwd("./imp_meta1_github")
+DATA_DIR <- "data"
+OUT_DIR  <- "output"
+dir.create(OUT_DIR, showWarnings = FALSE)
+
+KEGG_DIR    <- file.path("./kegg2492_out70")
+KEGG_DIR_FR <- file.path(KEGG_DIR, "kegg70_corrected")
+MAG_AB_FILE <- file.path(DATA_DIR, "drep2602_relAb.csv")
+
+physeq2492       <- readRDS(file.path(DATA_DIR, "physeq2492.RDS"))
+soilNutrient_sgm <- read.csv(file.path(DATA_DIR, "soilNutrient_sgm.csv"))
+
+treatment_levels <- c("Control", "Biogas", "Cow", "Pig")
+type_levels      <- c("Soil", "Rhizosphere", "Endosphere", "Earthworm", "Vole", "Flower", "Bumblebee")
+
+sample_data(physeq2492)$plot           <- factor(sample_data(physeq2492)$plot)
+sample_data(physeq2492)$treatment      <- factor(sample_data(physeq2492)$treatment, levels = treatment_levels)
+sample_data(physeq2492)$type           <- factor(sample_data(physeq2492)$type, levels = type_levels)
+sample_data(physeq2492)$sampling_round <- factor(sample_data(physeq2492)$sampling_round)
+stopifnot(!anyNA(sample_data(physeq2492)$treatment), !anyNA(sample_data(physeq2492)$type))
+
+sample_types  <- levels(droplevels(sample_data(physeq2492)$type))
+fer_treatment <- levels(sample_data(physeq2492)$treatment)
+
+colors_fer <-c("Control"= "#33A02C", "Biogas"= "#1F78B4", "Cow"= "#5C4A8E", "Pig"= "#F06664")
+colors_tc <-c("Soil"= "black", "Rhizosphere"= "#FDBF6F", "Endosphere"= "#c28169", "Earthworm"= "#820000",
+              "Vole"= "#6A3D9A", "Flower"= "#7cccac", "Bumblebee"= "#FFC72C")
+colors_ftc <- c(colors_fer, colors_tc)   # treatment + compartment colours in one scale
+fer_labels <- c("Control", "Biogas digestate", "Cow/horse manure", "Pig slurry")
+
+## =============================================================================
+## 1. QC + ALPHA DIVERSITY
+## =============================================================================
+metadata <- data.frame(sample_data(physeq2492), check.names = FALSE)
+metadata$seqDepth_scaled <- as.numeric(scale(metadata$seqDepth))
+
+rich <- estimate_richness(physeq2492, measures = c("Shannon", "Simpson", "InvSimpson"))
+rownames(rich) <- sample_names(physeq2492)
+otu <- as(otu_table(physeq2492), "matrix")
+if (!taxa_are_rows(physeq2492)) otu <- t(otu)
+rich$Observed <- colSums(otu > 0)
+metadata <- metadata %>% cbind(rich[rownames(metadata), ])
+
+design_table   <- table(metadata$treatment, metadata$sampling_round, metadata$type)
+rounds_present <- names(which(apply(design_table[, , 1] > 0, 1, sum) > 1))
+
+# full model (with sampling_round)
+alpha_full_shannon <- lmer(Shannon ~ treatment * type * sampling_round + (1 | plot),
+                           data = subset(metadata, type != "Earthworm" & treatment %in% rounds_present))
+anova(alpha_full_shannon)
+drop1(alpha_full_shannon, test = "Chisq")
+
+# reduced model (sampling_round dropped)
+alpha_reduced_shannon <- lmer(Shannon ~ treatment * type + (1 | plot), data = metadata)
+anova(alpha_reduced_shannon)
+emmeans(alpha_reduced_shannon, pairwise ~ treatment | type, adjust = "BH")$contrasts
+
+ggplot(metadata, aes(type, Shannon, fill = treatment)) +
+  geom_boxplot(position = position_dodge2(preserve = "single")) +
+  scale_fill_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime") +
+  theme_bw(base_size = 12) + theme(legend.position = "bottom") +
+  labs(x= "Trophic compartments")
+
+## =============================================================================
+## 2. BETA DIVERSITY
+## =============================================================================
+compute_distances <- function(ps) {      # also used in Section 4
+  otu <- as(otu_table(ps), "matrix")
+  if (!taxa_are_rows(ps)) otu <- t(otu)
+  pseudo <- otu + min(otu[otu > 0]) / 2
+  clr <- apply(log(pseudo), 2, function(x) x - mean(x))
+  list(aitchison = dist(t(clr), method = "euclidean"),
+       wunifrac  = phyloseq::distance(ps, method = "wunifrac"),
+       jaccard   = phyloseq::distance(ps, method = "jaccard"))
+}
+
+dist_qc <- compute_distances(physeq2492)
+ord_qc  <- ordinate(physeq2492, method = "PCoA", distance = dist_qc$aitchison)
+plot_ordination(physeq2492, ord_qc) +
+  geom_point(aes(fill = type), size = 4, shape = 21) +
+  scale_fill_manual(values = colors_tc, name = "Trophic compartments") + theme_bw(base_size = 12) +
+  theme(legend.position = "bottom") +
+  ggtitle("QC ordination (Aitchison, all compartments)")
+  
+
+
+ps            <- physeq2492
+type_var      <- "type"
+treatment_var <- "treatment"
+round_var     <- "sampling_round"
+plot_var      <- "plot"
+nperm         <- 999
+ellipse_min_n <- 3
+
+make_aitchison <- function(ps_sub) {
+  otu <- as(otu_table(ps_sub), "matrix")
+  if (!taxa_are_rows(ps_sub)) otu <- t(otu)
+  otu <- otu[, colSums(otu) > 0, drop = FALSE]
+  pseudo <- otu + min(otu[otu > 0]) / 2
+  clr <- apply(log(pseudo), 2, function(x) x - mean(x))
+  stats::dist(t(clr), method = "euclidean")
+}
+
+extract_adonis_term <- function(tab, term) {
+  if (is.null(tab)) return(list(R2 = NA_real_, F = NA_real_, p = NA_real_))
+  idx <- which(rownames(tab) == term)
+  if (length(idx) == 0) return(list(R2 = NA_real_, F = NA_real_, p = NA_real_))
+  list(R2 = tab$R2[idx[1]], F = tab$F[idx[1]], p = tab$`Pr(>F)`[idx[1]])
+}
+
+check_beta_structure <- function(meta, treatment_var, round_var, plot_var) {
+  has_round_var       <- round_var %in% names(meta)
+  has_multiple_rounds <- has_round_var && dplyr::n_distinct(na.omit(meta[[round_var]])) > 1
+  has_repeated_plot   <- plot_var %in% names(meta) && any(table(meta[[plot_var]]) > 1)
+  max_plot_repeat     <- if (plot_var %in% names(meta)) max(table(meta[[plot_var]])) else 1
+  round_balance <- if (has_round_var) {
+    meta %>% filter(!is.na(.data[[treatment_var]]), !is.na(.data[[round_var]])) %>%
+      count(.data[[treatment_var]], .data[[round_var]], name = "n")
+  } else NULL
+  list(has_round_var = has_round_var, has_multiple_rounds = has_multiple_rounds,
+       has_repeated_plot = has_repeated_plot, max_plot_repeat = max_plot_repeat,
+       round_balance = round_balance)
+}
+
+run_betadisper <- function(d, meta, treatment_var, nperm = 999) {
+  meta    <- meta[match(labels(d), meta$SampleID), , drop = FALSE]
+  bd      <- vegan::betadisper(d, group = factor(meta[[treatment_var]]))
+  bd_perm <- vegan::permutest(bd, permutations = nperm)
+  list(model = bd, permutest = bd_perm, F = bd_perm$tab$F[1], p = bd_perm$tab$`Pr(>F)`[1])
+}
+
+run_permanova <- function(d, meta, treatment_var, round_var, plot_var, nperm = 999) {
+  meta   <- meta[match(labels(d), meta$SampleID), , drop = FALSE]
+  design <- check_beta_structure(meta, treatment_var, round_var, plot_var)
+  
+  # A. treatment (no strata: treatment does not vary within plot)
+  treatment_perm  <- vegan::adonis2(as.formula(paste("d ~", treatment_var)),
+                                    data = meta, permutations = nperm, by = "terms")
+  treatment_stats <- extract_adonis_term(treatment_perm, treatment_var)
+  
+  # B. treatment x round, permutations restricted within plot
+  round_perm <- NULL
+  round_stats <- interaction_stats <- list(R2 = NA_real_, F = NA_real_, p = NA_real_)
+  if (design$has_multiple_rounds && design$has_repeated_plot) {
+    round_perm <- vegan::adonis2(as.formula(paste("d ~", treatment_var, "*", round_var)),
+                                 data = meta, permutations = nperm,
+                                 strata = meta[[plot_var]], by = "terms")
+    round_stats       <- extract_adonis_term(round_perm, round_var)
+    interaction_stats <- extract_adonis_term(round_perm, paste0(treatment_var, ":", round_var))
+  }
+  
+  list(treatment_permanova = treatment_perm, round_permanova = round_perm,
+       treatment_R2 = treatment_stats$R2, treatment_F = treatment_stats$F, treatment_p = treatment_stats$p,
+       round_R2 = round_stats$R2, round_F = round_stats$F, round_p = round_stats$p,
+       interaction_R2 = interaction_stats$R2, interaction_F = interaction_stats$F,
+       interaction_p = interaction_stats$p, design = design)
+}
+
+# one centroid per plot (plot = experimental unit)
+run_plot_centroid_permanova <- function(d, meta, treatment_var, plot_var, nperm = 999) {
+  meta <- meta[match(labels(d), meta$SampleID), , drop = FALSE]
+  ord  <- ape::pcoa(d)
+  coords <- as.data.frame(ord$vectors)
+  coords$SampleID <- rownames(coords)
+  axis_names <- colnames(ord$vectors)
+  
+  centroids <- coords %>%
+    left_join(meta %>% select(SampleID, all_of(plot_var), all_of(treatment_var)), by = "SampleID") %>%
+    group_by(.data[[plot_var]], .data[[treatment_var]]) %>%
+    summarise(across(all_of(axis_names), \(x) mean(x, na.rm = TRUE)), .groups = "drop")
+  
+  centroid_matrix <- centroids %>% select(all_of(axis_names)) %>% as.matrix()
+  rownames(centroid_matrix) <- centroids[[plot_var]]
+  centroid_dist <- stats::dist(centroid_matrix)
+  centroid_meta <- centroids %>% select(all_of(plot_var), all_of(treatment_var))
+  
+  perm  <- vegan::adonis2(as.formula(paste("centroid_dist ~", treatment_var)),
+                          data = centroid_meta, permutations = nperm, by = "terms")
+  stats <- extract_adonis_term(perm, treatment_var)
+  list(permanova = perm, centroid_data = centroids, centroid_distance = centroid_dist,
+       R2 = stats$R2, F = stats$F, p = stats$p)
+}
+
+run_beta_one <- function(ps_sub, distance_name = c("Aitchison", "Weighted UniFrac"),
+                         treatment_var, round_var, plot_var, nperm = 999, colors_fer) {
+  distance_name <- match.arg(distance_name)
+  
+  meta <- data.frame(sample_data(ps_sub), check.names = FALSE)
+  keep <- !is.na(meta[[treatment_var]]) & !is.na(meta[[plot_var]])
+  ps_sub <- prune_samples(keep, ps_sub)
+  ps_sub <- prune_taxa(taxa_sums(ps_sub) > 0, ps_sub)
+  meta <- data.frame(sample_data(ps_sub), check.names = FALSE)
+  meta$SampleID <- rownames(meta)
+  
+  if (distance_name == "Aitchison") {
+    d <- make_aitchison(ps_sub)
+  } else {
+    if (is.null(phy_tree(ps_sub, errorIfNULL = FALSE))) stop("Weighted UniFrac requires a phylogenetic tree.")
+    d <- phyloseq::distance(ps_sub, method = "wunifrac")
+  }
+  meta <- meta[match(labels(d), meta$SampleID), , drop = FALSE]
+  
+  bd_res   <- run_betadisper(d, meta, treatment_var, nperm)
+  perm_res <- run_permanova(d, meta, treatment_var, round_var, plot_var, nperm)
+  centroid_res <- tryCatch(
+    run_plot_centroid_permanova(d, meta, treatment_var, plot_var, nperm),
+    error = function(e) { message("Centroid PERMANOVA failed: ", conditionMessage(e)); NULL })
+  
+  centroid_R2 <- if (is.null(centroid_res)) NA_real_ else centroid_res$R2
+  centroid_F  <- if (is.null(centroid_res)) NA_real_ else centroid_res$F
+  centroid_p  <- if (is.null(centroid_res)) NA_real_ else centroid_res$p
+  
+  # PCoA
+  ord  <- ape::pcoa(d)
+  axes <- as.data.frame(ord$vectors[, 1:2, drop = FALSE])
+  colnames(axes) <- c("PCoA1", "PCoA2")
+  axes$SampleID <- rownames(axes)
+  plot_df <- meta %>% left_join(axes, by = "SampleID")
+  rel_eig <- ord$values$Relative_eig
+  
+  ellipse_groups <- plot_df %>% count(.data[[treatment_var]], name = "n") %>%
+    filter(n >= ellipse_min_n) %>% pull(.data[[treatment_var]])
+  ellipse_df <- plot_df %>% filter(.data[[treatment_var]] %in% ellipse_groups)
+  
+  p <- ggplot(plot_df, aes(PCoA1, PCoA2, color = .data[[treatment_var]])) +
+    geom_point(size = 3, alpha = 0.9)
+  if (nrow(ellipse_df) > 0) {
+    p <- p + stat_ellipse(data = ellipse_df, aes(group = .data[[treatment_var]]),
+                          level = 0.95, linewidth = 0.7, show.legend = FALSE)
+  }
+  p <- p +
+    scale_color_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime", drop = FALSE) +
+    labs(x = paste0("PCoA1 (", sprintf("%.1f", rel_eig[1] * 100), "%)"),
+         y = paste0("PCoA2 (", sprintf("%.1f", rel_eig[2] * 100), "%)")) +
+    theme_bw(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", size = 13),
+          plot.subtitle = element_text(size = 8.5, lineheight = 1.05),
+          axis.title = element_text(face = "bold"))
+  
+  list(distance = d, betadisper = bd_res$model, betadisper_permutest = bd_res$permutest,
+       betadisper_F = bd_res$F, betadisper_p = bd_res$p,
+       treatment_permanova = perm_res$treatment_permanova, round_permanova = perm_res$round_permanova,
+       treatment_R2 = perm_res$treatment_R2, treatment_F = perm_res$treatment_F, treatment_p = perm_res$treatment_p,
+       round_R2 = perm_res$round_R2, round_F = perm_res$round_F, round_p = perm_res$round_p,
+       interaction_R2 = perm_res$interaction_R2, interaction_F = perm_res$interaction_F,
+       interaction_p = perm_res$interaction_p,
+       centroid_permanova = if (!is.null(centroid_res)) centroid_res$permanova else NULL,
+       centroid_R2 = centroid_R2, centroid_F = centroid_F, centroid_p = centroid_p,
+       design = perm_res$design, ordination = ord, plot_data = plot_df, plot = p)
+}
+
+sample_types <- levels(droplevels(sample_data(ps)$type))
+meta_all     <- data.frame(sample_data(ps), check.names = FALSE)
+
+# ---- run Aitchison ----
+aitchison_results <- list(); aitchison_plots <- list()
+for (tp in sample_types) {
+  message("Aitchison: ", tp)
+  ps_tp <- prune_samples(sample_data(ps)[[type_var]] == tp, ps)
+  ps_tp <- prune_taxa(taxa_sums(ps_tp) > 0, ps_tp)
+  res <- tryCatch(
+    run_beta_one(ps_tp, "Aitchison", treatment_var, round_var, plot_var, nperm, colors_fer),
+    error = function(e) { message("Aitchison failed for ", tp, ": ", conditionMessage(e)); NULL })
+  if (!is.null(res)) {
+    res$plot <- res$plot + ggtitle(tp)
+    aitchison_results[[tp]] <- res
+    aitchison_plots[[tp]]   <- res$plot
+  }
+}
+
+# ---- run weighted UniFrac ----
+wunifrac_results <- list(); wunifrac_plots <- list()
+for (tp in sample_types) {
+  message("Weighted UniFrac: ", tp)
+  ps_tp <- prune_samples(sample_data(ps)[[type_var]] == tp, ps)
+  ps_tp <- prune_taxa(taxa_sums(ps_tp) > 0, ps_tp)
+  res <- tryCatch(
+    run_beta_one(ps_tp, "Weighted UniFrac", treatment_var, round_var, plot_var, nperm, colors_fer),
+    error = function(e) { message("Weighted UniFrac failed for ", tp, ": ", conditionMessage(e)); NULL })
+  if (!is.null(res)) {
+    res$plot <- res$plot + ggtitle(tp)
+    wunifrac_results[[tp]] <- res
+    wunifrac_plots[[tp]]   <- res$plot
+  }
+}
+
+aitchison_figure <- wrap_plots(aitchison_plots[intersect(sample_types, names(aitchison_plots))], ncol = 4) +
+  plot_layout(guides = "collect") + plot_annotation(title = "Aitchison beta diversity") &
+  theme(legend.position = "bottom")
+wunifrac_figure <- wrap_plots(wunifrac_plots[intersect(sample_types, names(wunifrac_plots))], ncol = 4) +
+  plot_layout(guides = "collect") + plot_annotation(title = "Weighted UniFrac beta diversity") &
+  theme(legend.position = "bottom")
+# ggsave(plot= aitchison_figure, "./output/Suppl_figure1.jpg", height= 8, width = 15, dpi= 300)                   # ---- Figure S1 ----
+
+# ---- summary table ----
+extract_beta_summary <- function(results, distance_name) {
+  bind_rows(lapply(names(results), function(tp) {
+    x <- results[[tp]]
+    data.frame(type = tp, distance = distance_name,
+               repeated_plot = x$design$has_repeated_plot, multiple_rounds = x$design$has_multiple_rounds,
+               max_samples_per_plot = x$design$max_plot_repeat,
+               treatment_R2 = x$treatment_R2, treatment_F = x$treatment_F, treatment_p = x$treatment_p,
+               round_R2 = x$round_R2, round_F = x$round_F, round_p = x$round_p,
+               interaction_R2 = x$interaction_R2, interaction_F = x$interaction_F, interaction_p = x$interaction_p,
+               centroid_treatment_R2 = x$centroid_R2, centroid_treatment_F = x$centroid_F,
+               centroid_treatment_p = x$centroid_p,
+               betadisper_F = x$betadisper_F, betadisper_p = x$betadisper_p)
+  }))
+}
+
+sig_label <- function(p) {
+  case_when(is.na(p) ~ NA_character_, p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ "ns")
+}
+
+permanova_summary <- bind_rows(extract_beta_summary(aitchison_results, "Aitchison"),
+                               extract_beta_summary(wunifrac_results, "Weighted UniFrac")) %>%
+  group_by(distance) %>%
+  mutate(treatment_p_BH          = p.adjust(treatment_p, method = "BH"),
+         round_p_BH              = p.adjust(round_p, method = "BH"),
+         interaction_p_BH        = p.adjust(interaction_p, method = "BH"),
+         centroid_treatment_p_BH = p.adjust(centroid_treatment_p, method = "BH"),
+         betadisper_p_BH         = p.adjust(betadisper_p, method = "BH")) %>%
+  ungroup() %>%
+  mutate(treatment_sig   = sig_label(treatment_p_BH),
+         round_sig       = sig_label(round_p_BH),
+         interaction_sig = sig_label(interaction_p_BH),
+         centroid_sig    = sig_label(centroid_treatment_p_BH),
+         betadisper_sig  = sig_label(betadisper_p_BH))
+
+compact_results <- permanova_summary %>%
+  select(type, distance, repeated_plot, multiple_rounds,
+         centroid_treatment_R2, centroid_treatment_p, centroid_treatment_p_BH,
+         interaction_R2, interaction_p, interaction_p_BH, betadisper_p, betadisper_p_BH)
+compact_results
+# write.csv(permanova_summary, file.path(OUT_DIR, "beta_permanova_summary.csv"), row.names = FALSE)
+
+# design balance per compartment
+for (tp in sample_types) {
+  tmp <- meta_all %>% filter(.data[[type_var]] == tp)
+  cat("\n==", tp, "==\n")
+  print(table(tmp[[treatment_var]], tmp[[round_var]], useNA = "ifany"))
+  cat("Samples per plot:\n"); print(table(table(tmp[[plot_var]])))
+}
+
+## =============================================================================
+## 3. MAASLIN3 (abundance model; plot-averaged, MAG level)
+## =============================================================================
+set.seed(060326)
+sample_types     <- levels(droplevels(sample_data(physeq2492)$type))
+processing_order <- sample_types
+
+physeq_list <- setNames(lapply(sample_types, function(current_type) {
+  ps_sub <- prune_samples(sample_data(physeq2492)$type == current_type, physeq2492)
+  prune_taxa(taxa_sums(ps_sub) > 0, ps_sub)
+}), sample_types)
+
+prevalence_filter <- function(taxa_tab, min_prev = 0.10) {
+  taxa_tab[, colMeans(taxa_tab > 0) >= min_prev, drop = FALSE]
+}
+
+# Hedges' g vs reference on log2(non-zero) values (matches MaAsLin3 hurdle abundance model)
+hedges_g_vs_ref <- function(y, group, ref_level) {
+  group <- factor(group)
+  ref_vals <- y[group == ref_level]; ref_vals <- ref_vals[!is.na(ref_vals)]
+  n_ref <- length(ref_vals)
+  var_ref <- if (n_ref >= 2) var(ref_vals) else NA_real_
+  bind_rows(lapply(setdiff(levels(group), ref_level), function(lv) {
+    lv_vals <- y[group == lv]; lv_vals <- lv_vals[!is.na(lv_vals)]
+    n_lv <- length(lv_vals)
+    if (n_lv < 2 || n_ref < 2) {
+      return(data.frame(value = lv, manual_log2_meandiff = NA_real_, n_level = n_lv, n_ref = n_ref,
+                        cohens_d = NA_real_, hedges_g = NA_real_))
+    }
+    df <- n_lv + n_ref - 2
+    sp <- sqrt(((n_lv - 1) * var(lv_vals) + (n_ref - 1) * var_ref) / df)
+    mean_diff <- mean(lv_vals) - mean(ref_vals)
+    d <- if (sp > 0) mean_diff / sp else NA_real_
+    J <- 1 - 3 / (4 * df - 1)
+    data.frame(value = lv, manual_log2_meandiff = mean_diff, n_level = n_lv, n_ref = n_ref,
+               cohens_d = d, hedges_g = d * J)
+  }))
+}
+
+maaslin_results <- lapply(processing_order, function(tp) {
+  ps_sub <- physeq_list[[tp]]
+  taxa_tab <- as.data.frame(otu_table(ps_sub))
+  if (taxa_are_rows(ps_sub)) taxa_tab <- t(taxa_tab)
+  
+  meta_sub <- data.frame(sample_data(ps_sub), check.names = FALSE)
+  meta_sub$plot <- factor(meta_sub$plot)
+  meta_sub <- meta_sub[stats::complete.cases(meta_sub[, c("SampleID", "treatment", "plot")]), ]
+  if (nrow(meta_sub) == 0) return(NULL)
+  rownames(meta_sub) <- meta_sub$SampleID
+  taxa_tab <- taxa_tab[rownames(meta_sub), , drop = FALSE]
+  
+  # average MAG abundance across sampling rounds, per plot
+  plot_groups <- split(rownames(meta_sub), as.character(meta_sub$plot))
+  n_rounds_per_plot <- lengths(plot_groups)
+  taxa_avg <- as.data.frame(t(vapply(plot_groups,
+                                     function(s) colMeans(taxa_tab[s, , drop = FALSE]),
+                                     numeric(ncol(taxa_tab)))))
+  colnames(taxa_avg) <- colnames(taxa_tab)
+  
+  meta_avg <- meta_sub %>% distinct(plot, treatment) %>%
+    mutate(plot = as.character(plot)) %>% filter(plot %in% names(plot_groups))
+  if (any(duplicated(meta_avg$plot))) stop(tp, ": treatment not fully nested in plot.")
+  rownames(meta_avg) <- meta_avg$plot
+  meta_avg <- meta_avg[names(plot_groups), , drop = FALSE]
+  meta_avg$n_rounds  <- n_rounds_per_plot[meta_avg$plot]
+  meta_avg$treatment <- droplevels(meta_avg$treatment)
+  rownames(taxa_avg) <- names(plot_groups)
+  
+  taxa_avg <- prevalence_filter(taxa_avg, min_prev = 0.10)
+  if (nrow(meta_avg) < 10 || ncol(taxa_avg) == 0) {
+    message(tp, ": too few plots or MAGs -- skipped."); return(NULL)
+  }
+  
+  out_dir <- file.path(OUT_DIR, paste0("maaslin3_", tp, "_total"))
+  fit_total <- tryCatch(
+    maaslin3(input_data = taxa_avg, input_metadata = meta_avg, output = out_dir,
+             formula = "~ treatment", normalization = "NONE", transform = "LOG",
+             augment = TRUE, standardize = TRUE, plot_associations = FALSE,
+             small_random_effects = FALSE,
+             coef_plot_vars = c("treatment Cow", "treatment Biogas", "treatment Pig"),
+             cores = 48),
+    error = function(e) { message(tp, " failed: ", conditionMessage(e)); NULL })
+  if (is.null(fit_total)) return(NULL)
+  
+  results_path <- file.path(out_dir, "all_results.tsv")
+  if (!file.exists(results_path)) return(NULL)
+  raw_results <- read_tsv(results_path, show_col_types = FALSE) %>% mutate(compartment = tp)
+  
+  abund_results <- raw_results %>% filter(model == "abundance", is.na(error))
+  
+  ref_level <- levels(meta_avg$treatment)[1]
+  smd_df <- bind_rows(lapply(colnames(taxa_avg), function(feat) {
+    x <- taxa_avg[[feat]]
+    hedges_g_vs_ref(ifelse(x > 0, log2(x), NA_real_), meta_avg$treatment, ref_level) %>%
+      mutate(feature = feat)
+  }))
+  
+  abund_results %>% left_join(smd_df, by = c("feature", "value"))
+})
+names(maaslin_results) <- processing_order
+
+combined_abundance <- bind_rows(compact(maaslin_results))
+# write.csv(combined_abundance, file.path(OUT_DIR, "maaslin3_combined_abundance.csv"), row.names = FALSE)
+# to skip re-running MaAsLin3:
+combined_abundance <- read.csv("./data/maaslin3_combined_abundance_2026-09-08.csv")
+
+classify_status <- function(df, joint_col = "qval_joint", individual_col = "qval_individual",
+                            effect_col = "hedges_g", alpha = 0.05, effect_threshold = 0.2,
+                            pos_label = "winner", neg_label = "loser") {
+  df %>% mutate(status = case_when(
+    .data[[joint_col]] >= alpha ~ "neutral",
+    .data[[joint_col]] < alpha & abs(.data[[effect_col]]) < effect_threshold ~ "neutral",
+    .data[[joint_col]] < alpha & .data[[individual_col]] >= alpha ~ "joint_only",
+    .data[[joint_col]] < alpha & .data[[individual_col]] < alpha & .data[[effect_col]] >  effect_threshold ~ pos_label,
+    .data[[joint_col]] < alpha & .data[[individual_col]] < alpha & .data[[effect_col]] < -effect_threshold ~ neg_label,
+    TRUE ~ "unclassified"))
+}
+
+abundance_effect_threshold <- 0.2
+mas_abundance_classified <- classify_status(combined_abundance, effect_col = "hedges_g",
+                                            effect_threshold = abundance_effect_threshold)
+
+status_all_compartments <- mas_abundance_classified %>%
+  select(feature, compartment, value, coef, manual_log2_meandiff, hedges_g,
+         n_level, n_ref, pval_individual, qval_individual, pval_joint, qval_joint, status)
+
+head(status_all_compartments, 1)
+
+status_all_compartments %>% count(status, compartment) %>%
+  group_by(compartment) %>% mutate(pct = round(100 * n / sum(n), 1)) %>% ungroup()
+
+joint_only_abundance <- status_all_compartments %>% filter(status == "joint_only")
+
+# directional consistency of hedges_g per compartment x treatment
+directional_test <- function(df, effect_col = "hedges_g") {
+  df %>% dplyr::filter(!is.na(.data[[effect_col]])) %>%
+    group_by(compartment, value) %>%
+    summarise(n_features = n(),
+              n_positive = sum(.data[[effect_col]] > 0),
+              n_negative = sum(.data[[effect_col]] < 0),
+              median_effect = median(.data[[effect_col]]),
+              sign_test_p = tryCatch(binom.test(n_positive, n_positive + n_negative, p = 0.5)$p.value,
+                                     error = function(e) NA_real_),
+              wilcox_p = tryCatch(wilcox.test(.data[[effect_col]], mu = 0)$p.value,
+                                  error = function(e) NA_real_),
+              .groups = "drop") %>%
+    dplyr::mutate(direction = case_when(sign_test_p < 0.05 & median_effect > 0 ~ "trending positive",
+                                 sign_test_p < 0.05 & median_effect < 0 ~ "trending negative",
+                                 TRUE ~ "no consistent direction"))
+}
+
+directional_summary <- directional_test(combined_abundance, effect_col = "hedges_g")
+directional_summary %>% print(n = 21)
+
+directional_summary %>%
+  mutate(sig_flag = case_when(wilcox_p < 0.05 ~ "TRUE", wilcox_p > 0.05 ~ "FALSE")) %>%
+  ggplot(aes(x = median_effect, y = reorder(compartment, median_effect), colour = value, alpha = sig_flag)) +
+  geom_vline(xintercept = 0, linetype = 1, colour = "grey50") +
+  geom_point(aes(size = n_features), shape = 21, stroke = 1.5, position = position_dodge(width = 0.3)) +
+  scale_color_manual(values = colors_fer, labels = fer_labels[-1], name = "Fertilization regime") +
+  scale_alpha_manual(values = c("TRUE" = 1, "FALSE" = 0.3), guide = "none") +
+  labs(y = "Trophic compartments") +
+  theme_test() + theme_cleveland()
+
+# taxonomy + reliability flag
+physeq2492.taxonomy <- data.frame(physeq2492@tax_table)
+rownames(physeq2492.taxonomy) <- NULL
+colnames(physeq2492.taxonomy)[8] <- "feature"     # column 8 of tax_table = MAG ID
+
+status_all_compartments <- status_all_compartments %>%
+  left_join(physeq2492.taxonomy, by = "feature") %>%
+  mutate(reliable_effect = !is.na(n_level) & !is.na(n_ref) & n_level >= 3 & n_ref >= 3)
+
+top25_plot_df <- status_all_compartments %>%
+  filter(hedges_g > -5 & hedges_g < 5) %>%
+  mutate(plot_status = factor(case_when(status == "winner" ~ "Winner",
+                                        status == "loser" ~ "Loser",
+                                        status == "joint_only" ~ "Joint only",
+                                        TRUE ~ "Neutral"),
+                              levels = c("Winner", "Loser", "Joint only", "Neutral")),
+         sig_flag = qval_individual < 0.05,
+         plot_status2 = case_when(hedges_g < -2 ~ "Loser", hedges_g > 2 ~ "Winner", TRUE ~ "Neutral"))
+
+top25_plot_df$compartment <- factor(top25_plot_df$compartment, levels = type_levels)
+top25_plot_df$value       <- factor(top25_plot_df$value, levels = c("Biogas", "Cow", "Pig"))
+
+summary_df <- top25_plot_df %>%
+  group_by(compartment, value) %>%
+  summarise(n_loser   = sum(plot_status2 == "Loser", na.rm = TRUE),
+            n_winner  = sum(plot_status2 == "Winner", na.rm = TRUE),
+            n_neutral = sum(plot_status2 == "Neutral", na.rm = TRUE),
+            .groups = "drop")
+summary_df
+
+# ---- tree + taxonomy + abundance + effect-size figure ----
+plot_df <- top25_plot_df %>% filter(plot_status != "Joint only", species != "unidentified")
+
+ps_rel <- physeq2492      # otu_table is already relative abundance
+ab_mat <- as(otu_table(ps_rel), "matrix"); if (!taxa_are_rows(ps_rel)) ab_mat <- t(ab_mat)
+abundance_df <- tibble(feature = rownames(ab_mat), rel_abundance = rowMeans(ab_mat, na.rm = TRUE))
+plot_df <- plot_df %>% left_join(abundance_df, by = "feature") %>%
+  mutate(rel_abundance = replace_na(rel_abundance, 0))
+
+tree <- phy_tree(physeq2492)
+tree_plot <- keep.tip(tree, intersect(unique(as.character(plot_df$feature)), tree$tip.label))
+
+p_tree <- ggtree(tree_plot) +
+  geom_tiplab(align = TRUE, linetype = "dotted", linesize = .35, aes(label = "")) +
+  theme_tree() + theme(plot.margin = margin(5, 0, 5, 2))
+tree_order <- p_tree$data %>% filter(isTip) %>% arrange(y) %>% pull(label)
+plot_df <- plot_df %>% filter(feature %in% tree_order) %>% mutate(feature = factor(feature, levels = tree_order))
+
+phyla <- sort(unique(na.omit(plot_df$phylum))); families <- sort(unique(na.omit(plot_df$family)))
+phylum_cols <- setNames(colorRampPalette(brewer.pal(12, "Paired"))(length(phyla)), phyla)
+family_cols <- setNames(colorRampPalette(brewer.pal(8, "Dark2"))(length(families)), families)
+phylum_guide <- guide_legend(order = 2, nrow = 1, byrow = TRUE, keywidth = unit(3, "mm"),
+                             keyheight = unit(3, "mm"), title.position = "left")
+family_guide <- guide_legend(order = 6, ncol = 11, byrow = TRUE, keywidth = unit(2.5, "mm"),
+                             keyheight = unit(2.5, "mm"), title.position = "left")
+
+tile_theme <- theme_void() +
+  theme(legend.position = "bottom", legend.text = element_text(size = 6), legend.title = element_text(size = 7),
+        axis.title.x = element_text(size = 10, angle = 45, hjust = 0.2, vjust = 0.4),
+        legend.spacing.x = unit(1, "mm"), plot.margin = margin(5, 1, 5, 1))
+
+p_phylum <- ggplot(plot_df, aes("Phylum", feature, fill = phylum)) + geom_tile() +
+  scale_fill_manual(values = phylum_cols, na.value = "grey90", guide = phylum_guide) +
+  labs(x = "Phylum", y = NULL, fill = "Phylum") + tile_theme
+p_family <- ggplot(plot_df, aes("Family", feature, fill = family)) + geom_tile() +
+  scale_fill_manual(values = family_cols, na.value = "grey90", guide = family_guide) +
+  labs(x = "Family", y = NULL, fill = "Family") + tile_theme
+
+max_ab <- max(plot_df$rel_abundance, na.rm = TRUE)
+p_abundance <- ggplot(plot_df, aes(rel_abundance, feature)) + geom_col(width = .85) +
+  scale_x_continuous(limits = c(0, max_ab * 2.5), labels = \(x) paste0(round(x, 1), "%"), expand = c(0, 0)) +
+  labs(x = "Mean relative\nabundance", y = NULL) + theme_test(base_size = 10) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), plot.margin = margin(5, 1, 5, 1))
+
+p_effect <- ggplot(plot_df, aes(hedges_g, feature, shape = plot_status2, color = value, fill = value, alpha = sig_flag)) +
+  geom_vline(xintercept = 0, color = "lightgray") +
+  geom_segment(aes(x = 0, xend = hedges_g, yend = feature), linewidth = .5) + geom_point(size = 3) +
+  scale_shape_manual(values = c(Winner = 24, Loser = 25, `Joint only` = 1, Neutral = 21)) +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = .7), guide = "none") +
+  scale_color_manual(values = colors_fer, labels = fer_labels[-1]) +
+  scale_fill_manual(values = colors_fer, guide = "none") +
+  guides(color = guide_legend(order = 1, nrow = 1), shape = guide_legend(order = 1, nrow = 1)) +
+  facet_grid(~compartment, scales = "free") +
+  labs(x = "Standardized mean difference", y = NULL, shape = "Effect", color = "Fertilization regime") +
+  theme_test(base_size = 10) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+        legend.position = "bottom", strip.text = element_text(size = 11))
+
+final_plot <- p_tree + p_phylum + p_family + p_abundance + p_effect +
+  plot_layout(widths = c(1.5, .18, .18, .48, 4.5), guides = "collect") &
+  theme(legend.position = "bottom", legend.box = "vertical",
+        legend.text = element_text(size = 7.5), legend.title = element_text(size = 8),
+        legend.margin = margin(0, 0, 0, 0), legend.box.margin = margin(0, 0, 0, 0))
+final_plot                                                                                                                  # ---- Figure 2 ----
+
+## =============================================================================
+## 4. TAXONOMIC CROSS-COMPARTMENT PROCRUSTES
+## =============================================================================
+metadata$pair_id <- paste(metadata$plot, metadata$sampling_round, sep = "_")
+sample_data(physeq2492)$pair_id <- metadata$pair_id[match(sample_names(physeq2492), rownames(metadata))]
+
+# one phyloseq per compartment, samples renamed to plot_round so compartments can be paired
+physeq_list_paired <- setNames(lapply(sample_types, function(tp) {
+  ps <- prune_samples(sample_data(physeq2492)$type == tp, physeq2492)
+  ps <- prune_taxa(taxa_sums(ps) > 0, ps)
+  sample_names(ps) <- sample_data(ps)$pair_id
+  ps
+}), sample_types)
+
+run_procrustes_suite <- function(metric, k = 2) {
+  ord_mats <- lapply(physeq_list_paired, function(ps) {
+    ord <- ordinate(ps, method = "PCoA", distance = compute_distances(ps)[[metric]])
+    ord$vectors[, seq_len(k), drop = FALSE]
+  })
+  combos <- combn(sample_types, 2)
+  tests <- apply(combos, 2, function(x) {
+    common <- intersect(rownames(ord_mats[[x[1]]]), rownames(ord_mats[[x[2]]]))
+    if (length(common) < 4) return(NULL)
+    list(test = protest(ord_mats[[x[1]]][common, ], ord_mats[[x[2]]][common, ], permutations = 999),
+         n_pairs = length(common))
+  })
+  names(tests) <- apply(combos, 2, paste, collapse = "_vs_")
+  tests[!sapply(tests, is.null)]
+}
+
+proc_tests_aitchison <- run_procrustes_suite("aitchison")
+proc_tests_jaccard   <- run_procrustes_suite("jaccard")
+proc_tests_wunifrac  <- run_procrustes_suite("wunifrac")
+
+proc_to_df <- function(tests, metric) {
+  data.frame(metric = metric, comparison = names(tests),
+             n_pairs     = sapply(tests, function(x) x$n_pairs),
+             m12_squared = sapply(tests, function(x) x$test$ss),
+             correlation = sapply(tests, function(x) x$test$t0),
+             p_raw       = sapply(tests, function(x) x$test$signif))
+}
+
+proc_pvals <- bind_rows(proc_to_df(proc_tests_aitchison, "aitchison"),
+                        proc_to_df(proc_tests_jaccard, "jaccard"),
+                        proc_to_df(proc_tests_wunifrac, "wunifrac")) %>%
+  group_by(metric) %>% mutate(p_BH = p.adjust(p_raw, method = "BH")) %>% ungroup()
+
+keep_comparison_table <- c("Soil_vs_Rhizosphere", "Soil_vs_Endosphere", "Soil_vs_Earthworm", "Soil_vs_Vole",
+                           "Soil_vs_Flower", "Soil_vs_Bumblebee", "Rhizosphere_vs_Endosphere",
+                           "Rhizosphere_vs_Earthworm", "Rhizosphere_vs_Vole", "Endosphere_vs_Earthworm",
+                           "Endosphere_vs_Vole", "Endosphere_vs_Flower", "Flower_vs_Bumblebee")
+proc_pvals1 <- subset(proc_pvals, comparison %in% keep_comparison_table) %>% print(n = 100)
+write.csv(proc_pvals, file.path(OUT_DIR, "procrustes_taxonomic_cross_compartment.csv"), row.names = FALSE)
+
+keep.comparison <- c("Soil_vs_Rhizosphere", "Soil_vs_Endosphere", "Soil_vs_Earthworm", "Soil_vs_Flower",
+                     "Rhizosphere_vs_Endosphere", "Rhizosphere_vs_Earthworm",
+                     "Endosphere_vs_Earthworm", "Endosphere_vs_Flower")
+
+# overlay: colour = compartment (points) and treatment (ellipses), both from colors_ftc
+plot_procrustes_overlay_tc <- function(procr_obj, meta_lookup, id_col = "pair_id",
+                                       label_A = "A", label_B = "B",
+                                       title = "Procrustes overlay", subtitle = NULL) {
+  X    <- as.data.frame(procr_obj$X);    colnames(X)    <- c("X", "Y")
+  Yrot <- as.data.frame(procr_obj$Yrot); colnames(Yrot) <- c("X", "Y")
+  ids  <- rownames(procr_obj$X)
+  X[[id_col]]    <- ids; X$type    <- label_A
+  Yrot[[id_col]] <- ids; Yrot$type <- label_B
+  
+  long_df <- merge(rbind(X, Yrot), meta_lookup, by = id_col)
+  long_df$type <- factor(long_df$type, levels = c(label_A, label_B))
+  scores_df <- merge(data.frame(id = ids, X = X$X, Y = X$Y, Xend = Yrot$X, Yend = Yrot$Y),
+                     meta_lookup, by.x = "id", by.y = id_col)
+  
+  rot <- procr_obj$rotation
+  ggplot(long_df, aes(x = X, y = Y)) +
+    geom_segment(data = scores_df, aes(x = X, y = Y, xend = Xend, yend = Yend),
+                 arrow = arrow(length = unit(0.1, "cm")), color = "grey50", inherit.aes = FALSE) +
+    geom_point(size = 4, shape = 21, stroke = 2, aes(colour = type)) +
+    stat_ellipse(aes(colour = treatment), linewidth = 0.6) +
+    scale_color_manual(values = colors_ftc) +
+    geom_hline(yintercept = 0, color = "blue") + geom_vline(xintercept = 0, color = "blue") +
+    geom_abline(slope = rot[2, 1] / rot[1, 1], intercept = 0, color = "blue", linetype = "dashed") +
+    geom_abline(slope = rot[2, 2] / rot[1, 2], intercept = 0, color = "blue", linetype = "dashed") +
+    theme_bw(base_size = 12) +
+    theme(aspect.ratio = 1, legend.position = "bottom", legend.box = "vertical",
+          plot.margin = ggplot2::margin(5, 5, 5, 5),
+          axis.title.x = element_text(margin = ggplot2::margin(t = 10), size = 12),
+          axis.title.y = element_text(margin = ggplot2::margin(r = 10), size = 12)) +
+    labs(title = title, subtitle = subtitle, x = "Axis 1", y = "Axis 2", colour = "Trophic compartment")
+}
+
+meta_pair_lookup <- metadata %>% distinct(pair_id, treatment)
+fmt_subtitle <- function(m2, r, p_raw, p_bh) sprintf("m2 = %.3f, r = %.3f, p = %.3f (BH p = %.3f)", m2, r, p_raw, p_bh)
+
+plot_list <- list()
+for (cmp in keep.comparison) {
+  if (!cmp %in% names(proc_tests_aitchison)) next
+  g <- strsplit(cmp, "_vs_")[[1]]
+  stats_row <- proc_pvals %>% filter(metric == "aitchison", comparison == cmp)
+  plot_list[[cmp]] <- plot_procrustes_overlay_tc(
+    proc_tests_aitchison[[cmp]]$test, meta_pair_lookup, label_A = g[1], label_B = g[2],
+    title = paste0(g[1], "\u2192 ", g[2]),
+    subtitle = fmt_subtitle(stats_row$m12_squared, stats_row$correlation, stats_row$p_raw, stats_row$p_BH))
+}
+wrap_plots(plot_list, ncol = 5) + plot_layout(guides = "collect") & theme(legend.position = "bottom")                                # ---- Figure 3 ----
+
+## =============================================================================
+## 5. SEM: COMMUNITY COMPOSITION
+## =============================================================================
+
+# macronutrient PC1 per plot_round (pca_export); read if provided, else build from soil nutrients
+if (file.exists(file.path(DATA_DIR, "pca_export.csv"))) {
+  pca_export <- read.csv(file.path(DATA_DIR, "pca_export.csv"))
+} else {
+  macro_vars <- c("Nitrate_NO3", "P_total", "K_total", "orgNitrogen_total")
+  soilNutrient <- soilNutrient_sgm %>% dplyr::mutate(plot = as.character(plot))
+  pca_macro <- prcomp(log10(soilNutrient[, macro_vars] + 1e-6), scale. = TRUE)
+  pca_export <- soilNutrient %>%
+    dplyr::mutate(nutrient_PC1_macro = pca_macro$x[, 1]) %>%
+    left_join(metadata %>% mutate(plot = as.character(plot)) %>%
+                distinct(plot, sampling_round, pair_id, treatment), by = "plot") %>%
+    distinct(pair_id, .keep_all = TRUE) %>%
+    dplyr::select(pair_id, plot, treatment, nutrient_PC1_macro)
+}
+pca_export$treatment <- factor(pca_export$treatment, levels = treatment_levels)
+
+pick_taxo_distance <- function(ps, default = "bray") {
+  m <- as(otu_table(ps), "matrix")
+  if (identical(default, "bray") && any(m < 0, na.rm = TRUE)) "euclidean" else default
+}
+
+build_axis_table_taxo <- function(axis_num) {
+  taxo_per_type <- lapply(sample_types, function(tp) {
+    ps <- physeq_list_paired[[tp]]
+    ord <- ordinate(ps, method = "PCoA", distance = pick_taxo_distance(ps))
+    data.frame(pair_id = rownames(ord$vectors), axis = ord$vectors[, axis_num]) %>%
+      rename(!!paste0(tolower(tp), "_axis", axis_num) := axis)
+  })
+  reduce(taxo_per_type, full_join, by = "pair_id") %>%
+    left_join(pca_export %>% select(pair_id, nutrient_PC1_macro, plot, treatment), by = "pair_id")
+}
+
+sem_taxo_ax1 <- build_axis_table_taxo(1)
+sem_taxo_ax2 <- build_axis_table_taxo(2)
+# dataset-specific: rows 34:39 were removed in the original analysis -- check before running
+sem_taxo_ax1 <- sem_taxo_ax1[-(34:39), ]
+sem_taxo_ax2 <- sem_taxo_ax2[-(34:39), ]
+
+run_sem_taxo_ax1 <- function(df) {
+  psem(
+    lmer(nutrient_PC1_macro ~ treatment + (1 | plot), data = df),
+    lmer(soil_axis1 ~ treatment + nutrient_PC1_macro + (1 | plot), data = df),
+    lmer(rhizosphere_axis1 ~ treatment + nutrient_PC1_macro + soil_axis1 + (1 | plot), data = df),
+    lmer(endosphere_axis1 ~ treatment + nutrient_PC1_macro + soil_axis1 + rhizosphere_axis1 + (1 | plot), data = df),
+    lm(earthworm_axis1 ~ soil_axis1 + endosphere_axis1, na.action = na.exclude, data = df),
+    lm(vole_axis1 ~ treatment + soil_axis1 + endosphere_axis1, na.action = na.exclude, data = df),
+    lm(flower_axis1 ~ endosphere_axis1, na.action = na.exclude, data = df),
+    bumblebee_axis1 %~~% flower_axis1,
+    data = df)
+}
+run_sem_taxo_ax2 <- function(df) {
+  psem(
+    lmer(nutrient_PC1_macro ~ treatment + (1 | plot), data = df),
+    lmer(soil_axis2 ~ treatment + nutrient_PC1_macro + (1 | plot), data = df),
+    lmer(rhizosphere_axis2 ~ treatment + nutrient_PC1_macro + soil_axis2 + (1 | plot), data = df),
+    lmer(endosphere_axis2 ~ treatment + nutrient_PC1_macro + soil_axis2 + rhizosphere_axis2 + (1 | plot), data = df),
+    lm(earthworm_axis2 ~ soil_axis2 + endosphere_axis2, na.action = na.exclude, data = df),
+    lm(vole_axis2 ~ treatment + soil_axis2 + endosphere_axis2, na.action = na.exclude, data = df),
+    lm(flower_axis2 ~ endosphere_axis2, na.action = na.exclude, data = df),
+    bumblebee_axis2 %~~% flower_axis2,
+    data = df)
+}
+sem_taxo1 <- run_sem_taxo_ax1(sem_taxo_ax1); summary(sem_taxo1)
+sem_taxo2 <- run_sem_taxo_ax2(sem_taxo_ax2); summary(sem_taxo2)
+
+## =============================================================================
+## 6. FUNCTIONAL BETA DIVERSITY (KEGG)
+## =============================================================================
+compartments_full <- c("Soil", "Rhizosphere", "Endosphere")
+
+set_rownames_from_col <- function(df, col) {
+  df <- as.data.frame(df); rownames(df) <- as.character(df[[col]]); df[[col]] <- NULL; df
+}
+
+clr_transform <- function(mat, pseudocount = NULL) {
+  mat <- as.matrix(mat)
+  if (is.null(pseudocount)) pseudocount <- min(mat[mat > 0], na.rm = TRUE) / 2
+  mat[mat == 0] <- pseudocount
+  mat <- mat / rowSums(mat)
+  log_mat <- log(mat)
+  sweep(log_mat, 1, rowMeans(log_mat), "-")
+}
+
+match_curated_pathway_cols <- function(available_cols, curated) {
+  matched <- vapply(curated, function(p) {
+    hits <- available_cols[grepl(p, available_cols, fixed = TRUE)]
+    if (length(hits) == 0) NA_character_ else hits[1]
+  }, character(1))
+  setNames(matched, curated)
+}
+
+extract_adonis_df <- function(a, compartment, model_label) {
+  if (is.null(a)) return(NULL)
+  df <- as.data.frame(a)
+  df$term <- rownames(df); df$compartment <- compartment; df$model <- model_label
+  rownames(df) <- NULL
+  df
+}
+
+# ---- completeness filter: keep only MAGs used for the functional profile (>=70%) ----
+mag_completeness  <- read.csv(file.path(KEGG_DIR, "MAG_completeness_thresholded.tsv"), sep = "\t")
+completeness_mags <- as.character(mag_completeness[[1]])
+
+physeq2492_filt <- prune_taxa(taxa_names(physeq2492) %in% completeness_mags, physeq2492)
+message(sprintf("Completeness filter: %d/%d taxa kept", ntaxa(physeq2492_filt), ntaxa(physeq2492)))
+physeq2492_filt <- prune_samples(sample_sums(physeq2492_filt) > 0, physeq2492_filt)
+
+metadata <- data.frame(sample_data(physeq2492_filt), check.names = FALSE) %>%
+  mutate(treatment      = factor(treatment, levels = fer_treatment),
+         sampling_round = factor(sampling_round),
+         plot           = factor(plot),
+         type           = factor(type, levels = sample_types),
+         plot_round     = interaction(plot, sampling_round, drop = TRUE),
+         pair_id        = paste(plot, sampling_round, sep = "_"))
+stopifnot(!anyNA(metadata$treatment))
+
+# ---- paired taxonomic + functional phyloseq objects ----
+sample_data(physeq2492_filt)$pair_id <- metadata$pair_id[match(sample_names(physeq2492_filt), rownames(metadata))]
+level2_file <- file.path(KEGG_DIR, "Ecosystem_Level2_functional_profile.tsv")
+
+physeq_list_paired <- setNames(lapply(sample_types, function(tp) {
+  ps <- prune_samples(sample_data(physeq2492_filt)$type == tp, physeq2492_filt)
+  ps <- prune_taxa(taxa_sums(ps) > 0, ps)
+  sample_names(ps) <- sample_data(ps)$pair_id
+  ps
+}), sample_types)
+
+build_functional_phyloseq_clr <- function(ecosystem_func_file, physeq_taxo_full) {
+  eco <- read.csv(ecosystem_func_file, sep = "\t", row.names = 1, check.names = FALSE)
+  shared <- intersect(rownames(eco), sample_names(physeq_taxo_full))
+  eco <- eco[shared, , drop = FALSE]
+  phyloseq(otu_table(as.matrix(clr_transform(eco)), taxa_are_rows = FALSE),
+           sample_data(physeq_taxo_full)[shared, ])
+}
+
+physeq_func_all <- build_functional_phyloseq_clr(level2_file, physeq2492_filt)
+physeq_func_list_paired <- setNames(lapply(sample_types, function(tp) {
+  ps <- prune_samples(sample_data(physeq_func_all)$type == tp, physeq_func_all)
+  sample_names(ps) <- sample_data(ps)$pair_id
+  ps
+}), sample_types)
+
+# ---- Level2 screening: treatment-only (plot centroids) + treatment x round ----
+run_betadisper_func <- function(dist_obj, group_factor) {
+  group_factor <- droplevels(as.factor(group_factor))
+  if (nlevels(group_factor) < 2) return(NULL)
+  bd <- tryCatch(betadisper(dist_obj, group_factor, type = "median"), error = function(e) NULL)
+  if (is.null(bd)) return(NULL)
+  list(betadisper = bd, permutest = tryCatch(permutest(bd, permutations = 999), error = function(e) NULL))
+}
+
+extract_betadisper_df <- function(bd_result, sample_type, test_label, factor_label) {
+  if (is.null(bd_result) || is.null(bd_result$permutest)) {
+    return(data.frame(SampleType = sample_type, Test = test_label, Factor = factor_label,
+                      Df = NA, SumOfSqs = NA, MeanSqs = NA, F = NA, N.Perm = NA, Pr_F = NA))
+  }
+  tab <- bd_result$permutest$tab
+  data.frame(SampleType = sample_type, Test = test_label, Factor = factor_label,
+             Df = tab["Groups", "Df"], SumOfSqs = tab["Groups", "Sum Sq"], MeanSqs = tab["Groups", "Mean Sq"],
+             F = tab["Groups", "F"], N.Perm = tab["Groups", "N.Perm"], Pr_F = tab["Groups", "Pr(>F)"])
+}
+
+test_treatment_only <- function(ecosystem_func_file_or_df, meta_compartment) {
+  eco <- if (is.character(ecosystem_func_file_or_df)) {
+    read.csv(ecosystem_func_file_or_df, sep = "\t", row.names = 1, check.names = FALSE)
+  } else ecosystem_func_file_or_df
+  shared <- intersect(rownames(eco), rownames(meta_compartment))
+  eco    <- eco[shared, , drop = FALSE]
+  meta_s <- meta_compartment[shared, , drop = FALSE]
+  if (nrow(eco) < 4 || ncol(eco) < 2) return(NULL)
+  
+  clr_full <- clr_transform(eco)
+  eco_plot <- set_rownames_from_col(aggregate(clr_full, by = list(plot = meta_s$plot), FUN = mean), "plot")
+  treat_by_plot <- set_rownames_from_col(meta_s %>% distinct(plot, treatment), "plot")
+  treat_by_plot <- treat_by_plot[rownames(eco_plot), , drop = FALSE]
+  treat_by_plot$treatment <- droplevels(treat_by_plot$treatment)
+  if (nlevels(treat_by_plot$treatment) < 2 || nrow(eco_plot) < 4) return(NULL)
+  
+  dist_plot <- vegdist(eco_plot, method = "euclidean")
+  perm <- tryCatch(adonis2(dist_plot ~ treatment, data = treat_by_plot, permutations = 999),
+                   error = function(e) NULL)
+  list(perm_treatment = perm, bd_treatment = run_betadisper_func(dist_plot, treat_by_plot$treatment),
+       clr_matrix = clr_full, eco_plot = eco_plot, treat_by_plot = treat_by_plot, meta = meta_s)
+}
+
+test_treatment_x_round <- function(ecosystem_func_file_or_df, meta_compartment) {
+  eco <- if (is.character(ecosystem_func_file_or_df)) {
+    read.csv(ecosystem_func_file_or_df, sep = "\t", row.names = 1, check.names = FALSE)
+  } else ecosystem_func_file_or_df
+  shared <- intersect(rownames(eco), rownames(meta_compartment))
+  eco    <- eco[shared, , drop = FALSE]
+  meta_s <- meta_compartment[shared, , drop = FALSE]
+  meta_s$sampling_round <- droplevels(meta_s$sampling_round)
+  meta_s$treatment      <- droplevels(meta_s$treatment)
+  meta_s$plot           <- droplevels(as.factor(meta_s$plot))
+  if (nlevels(meta_s$sampling_round) < 2) return(NULL)
+  if (nrow(eco) < 6 || ncol(eco) < 2) return(NULL)
+  
+  # drop strata (plots) with <2 samples
+  plot_tab <- table(meta_s$plot)
+  if (any(plot_tab < 2)) {
+    meta_s <- meta_s[meta_s$plot %in% names(plot_tab)[plot_tab >= 2], , drop = FALSE]
+    meta_s$plot <- droplevels(meta_s$plot)
+    eco <- eco[rownames(meta_s), , drop = FALSE]
+  }
+  
+  clr_full  <- clr_transform(eco)
+  dist_full <- vegdist(clr_full, method = "euclidean")
+  perm <- tryCatch(adonis2(dist_full ~ sampling_round * treatment, data = meta_s,
+                           permutations = 999, strata = meta_s$plot),
+                   error = function(e) NULL)
+  list(perm = perm,
+       bd_treatment   = run_betadisper_func(dist_full, meta_s$treatment),
+       bd_round       = run_betadisper_func(dist_full, meta_s$sampling_round),
+       bd_interaction = run_betadisper_func(dist_full, interaction(meta_s$sampling_round, meta_s$treatment, drop = TRUE)),
+       clr_matrix = clr_full, meta = meta_s)
+}
+
+get_meta_c <- function(ct) {
+  meta_c <- metadata %>% filter(type == ct)
+  set_rownames_from_col(tibble::rownames_to_column(meta_c, "SampleID_rn"), "SampleID_rn")
+}
+
+level2_p1_list <- list(); level2_p2_list <- list()
+for (ct in sample_types) {
+  meta_c <- get_meta_c(ct)
+  level2_p1_list[[ct]] <- test_treatment_only(level2_file, meta_c)
+  level2_p2_list[[ct]] <- test_treatment_x_round(level2_file, meta_c)
+}
+
+adonis_summary_df <- bind_rows(
+  bind_rows(lapply(names(level2_p1_list), function(ct)
+    extract_adonis_df(level2_p1_list[[ct]]$perm_treatment, ct, "Level2_treatment_only"))),
+  bind_rows(lapply(names(level2_p2_list), function(ct)
+    extract_adonis_df(level2_p2_list[[ct]]$perm, ct, "Level2_treatment_x_round"))))
+write.csv(adonis_summary_df, file.path(OUT_DIR, "adonis_summary_Level2.csv"), row.names = FALSE)
+
+betadisper_summary_df <- bind_rows(
+  bind_rows(lapply(names(level2_p1_list), function(ct)
+    extract_betadisper_df(level2_p1_list[[ct]]$bd_treatment, ct, "Level2_treatment_only", "treatment"))),
+  bind_rows(lapply(names(level2_p2_list), function(ct)
+    extract_betadisper_df(level2_p2_list[[ct]]$bd_treatment, ct, "Level2_treatment_x_round", "treatment"))),
+  bind_rows(lapply(names(level2_p2_list), function(ct)
+    extract_betadisper_df(level2_p2_list[[ct]]$bd_round, ct, "Level2_treatment_x_round", "sampling_round"))),
+  bind_rows(lapply(names(level2_p2_list), function(ct)
+    extract_betadisper_df(level2_p2_list[[ct]]$bd_interaction, ct, "Level2_treatment_x_round", "sampling_round:treatment"))))
+write.csv(betadisper_summary_df, file.path(OUT_DIR, "betadisper_summary_Level2.csv"), row.names = FALSE)
+
+adonis_summary_df
+betadisper_summary_df
+
+# ---- Level3 curated pathways ----
+curated_pathways <- c("Nitrogen metabolism", "Sulfur metabolism", "Phosphonate and phosphinate metabolism",
+                      "Two-component system", "ABC transporters", "Starch and sucrose metabolism",
+                      "Flagellar assembly", "Bacterial chemotaxis", "Quorum sensing",
+                      "Xenobiotics biodegradation and metabolism", "Plant hormone signal transduction")
+
+level3_full   <- read.csv(file.path(KEGG_DIR, "MAG_Level3_relative_abundance.tsv"), sep = "\t", row.names = 1, check.names = FALSE)
+level3_counts <- read.csv(file.path(KEGG_DIR, "MAG_Level3_counts_completeness_thresholded.tsv"), sep = "\t", row.names = 1, check.names = FALSE)
+L_all         <- read.csv(MAG_AB_FILE, row.names = 1, check.names = FALSE)
+
+pathway_col_map  <- match_curated_pathway_cols(colnames(level3_full), curated_pathways)
+matched_pathways <- pathway_col_map[!is.na(pathway_col_map)]
+print(matched_pathways)
+
+eco_l3 <- read.csv(file.path(KEGG_DIR, "Ecosystem_Level3_functional_profile.tsv"), sep = "\t", row.names = 1, check.names = FALSE)
+eco_l3_curated <- eco_l3[, unname(matched_pathways), drop = FALSE]
+colnames(eco_l3_curated) <- names(matched_pathways)
+
+level3_p1_list <- list()
+for (ct in sample_types) {
+  level3_p1_list[[ct]] <- tryCatch(test_treatment_only(eco_l3_curated, get_meta_c(ct)), error = function(e) NULL)
+}
+level3_summary_df <- bind_rows(lapply(names(level3_p1_list), function(ct)
+  extract_adonis_df(level3_p1_list[[ct]]$perm_treatment, ct, "Level3_curated_treatment_only")))
+write.csv(level3_summary_df, file.path(OUT_DIR, "adonis_summary_Level3curated.csv"), row.names = FALSE)
+level3_summary_df
+
+# ---- RLQ per compartment (MAG abundance x env x curated Level3 traits) ----
+run_rlq <- function(compartment, meta_c, L_all, level3_full, matched_pathways) {
+  samples_c <- intersect(rownames(meta_c), colnames(L_all))
+  L <- as.data.frame(t(L_all[, samples_c, drop = FALSE]))
+  L <- L[, colSums(L) > 0, drop = FALSE]
+  
+  R <- droplevels(meta_c[rownames(L), c("treatment", "sampling_round"), drop = FALSE])
+  R <- R[, !sapply(R, function(x) is.factor(x) && nlevels(x) < 2), drop = FALSE]
+  
+  Q <- level3_full[, unname(matched_pathways), drop = FALSE]
+  colnames(Q) <- names(matched_pathways)
+  Q <- Q[colnames(L), , drop = FALSE]
+  Q[is.na(Q)] <- 0
+  Q <- Q[, sapply(Q, function(x) length(unique(x)) > 1), drop = FALSE]
+  if (nrow(L) <= 3 || ncol(L) <= 3 || ncol(Q) <= 1 || ncol(R) == 0) return(NULL)
+  
+  tryCatch({
+    dudiL <- dudi.coa(L, scannf = FALSE, nf = 2)
+    dudiR <- dudi.hillsmith(R, row.w = dudiL$lw, scannf = FALSE, nf = 2)
+    dudiQ <- dudi.pca(Q, row.w = dudiL$cw, scannf = FALSE, nf = 2, scale = TRUE)
+    rlq(dudiR, dudiL, dudiQ, scannf = FALSE, nf = 2)
+  }, error = function(e) NULL)
+}
+
+rlq_results <- setNames(lapply(sample_types, function(ct)
+  run_rlq(ct, get_meta_c(ct), L_all, level3_full, matched_pathways)), sample_types)
+saveRDS(rlq_results, file.path(OUT_DIR, "rlq_results.rds"))
+
+# ---- number of contributing MAGs per curated pathway (Soil/Rhizo/Endo) ----
+redundancy_by_pathway <- function(pathway, level3_counts, L, meta_compartment) {
+  mags_with_pathway <- rownames(level3_counts)[level3_counts[[pathway]] > 0]
+  meta_compartment %>% distinct(treatment) %>% rowwise() %>%
+    mutate(n_contributing_mags = {
+      samp <- intersect(rownames(meta_compartment)[meta_compartment$treatment == treatment], rownames(L))
+      mm   <- intersect(mags_with_pathway, colnames(L))
+      if (length(samp) == 0 || length(mm) == 0) 0L else sum(colSums(L[samp, mm, drop = FALSE] > 0) > 0)
+    }) %>% ungroup() %>% select(treatment, n_contributing_mags)
+}
+
+redundancy_all_df <- bind_rows(lapply(compartments_full, function(ct) {
+  meta_c <- get_meta_c(ct)
+  L <- as.data.frame(t(L_all[, intersect(rownames(meta_c), colnames(L_all)), drop = FALSE]))
+  bind_rows(lapply(names(matched_pathways), function(pw_label) {
+    pw_col <- matched_pathways[[pw_label]]
+    if (!pw_col %in% colnames(level3_counts)) return(NULL)
+    cbind(compartment = ct, pathway = pw_label, redundancy_by_pathway(pw_col, level3_counts, L, meta_c))
+  }))
+}))
+write.csv(redundancy_all_df, file.path(OUT_DIR, "functional_redundancy_all.csv"), row.names = FALSE)
+redundancy_all_df
+
+## =============================================================================
+## 7. PROCRUSTES: COMMUNITY COMPOSITION -> FUNCTION (within compartment)
+## =============================================================================
+run_procrustes_taxo_vs_func <- function(compartment, taxo_distance = "bray", k = 2) {
+  ps_taxo <- physeq_list_paired[[compartment]]
+  ps_func <- physeq_func_list_paired[[compartment]]
+  common <- intersect(sample_names(ps_taxo), sample_names(ps_func))
+  if (length(common) < 4) return(NULL)
+  ps_taxo <- prune_samples(common, ps_taxo)
+  ps_func <- prune_samples(common, ps_func)
+  taxo_distance <- pick_taxo_distance(ps_taxo, taxo_distance)
+  
+  ord_taxo <- ordinate(ps_taxo, method = "PCoA", distance = taxo_distance)
+  ord_func <- ordinate(ps_func, method = "PCoA", distance = "euclidean")   # CLR -> Aitchison
+  scores_taxo <- ord_taxo$vectors[common, 1:k]
+  scores_func <- ord_func$vectors[common, 1:k]
+  
+  list(procrustes = procrustes(scores_taxo, scores_func, symmetric = TRUE),
+       protest = protest(scores_taxo, scores_func, permutations = 999),
+       ord_taxo = ord_taxo, ord_func = ord_func, common = common)
+}
+
+proc_taxo_func_list <- setNames(lapply(sample_types, run_procrustes_taxo_vs_func), sample_types)
+proc_taxo_func_list <- proc_taxo_func_list[!sapply(proc_taxo_func_list, is.null)]
+
+procrustes_taxo_func_df <- bind_rows(lapply(names(proc_taxo_func_list), function(ct) {
+  pr <- proc_taxo_func_list[[ct]]$protest
+  data.frame(compartment = ct, m2 = pr$ss, r = pr$t0, r2 = pr$t0^2, p_raw = pr$signif)
+}))
+procrustes_taxo_func_df$p_BH <- p.adjust(procrustes_taxo_func_df$p_raw, method = "BH")
+write.csv(procrustes_taxo_func_df, file.path(OUT_DIR, "procrustes_taxo_vs_func_summary.csv"), row.names = FALSE)
+procrustes_taxo_func_df
+
+# ---- ordination plots (taxonomic vs functional) ----
+plot_ordination_pair <- function(compartment, taxo_distance = "bray") {
+  ps_taxo <- physeq_list_paired[[compartment]]
+  ps_func <- physeq_func_list_paired[[compartment]]
+  common <- intersect(sample_names(ps_taxo), sample_names(ps_func))
+  ps_taxo <- prune_samples(common, ps_taxo); ps_func <- prune_samples(common, ps_func)
+  taxo_distance <- pick_taxo_distance(ps_taxo, taxo_distance)
+  
+  ord_taxo <- ordinate(ps_taxo, method = "PCoA", distance = taxo_distance)
+  ord_func <- ordinate(ps_func, method = "PCoA", distance = "euclidean")
+  mk_df <- function(ord, ps) data.frame(Axis1 = ord$vectors[common, 1], Axis2 = ord$vectors[common, 2],
+                                        as(sample_data(ps), "data.frame")[common, , drop = FALSE])
+  mk_plot <- function(df, ev, title) {
+    ggplot(df, aes(Axis1, Axis2, color = treatment)) +
+      geom_point(size = 3, alpha = 0.85) + stat_ellipse(linewidth = 0.4) + coord_equal() +
+      scale_color_manual(values = colors_ftc) +
+      labs(title = title, x = sprintf("Axis1 [%.1f%%]", ev[1] * 100), y = sprintf("Axis2 [%.1f%%]", ev[2] * 100)) +
+      theme_bw() + theme(legend.position = "bottom")
+  }
+  list(taxo = mk_plot(mk_df(ord_taxo, ps_taxo), ord_taxo$values$Relative_eig, paste(compartment, "- Taxonomic")),
+       func = mk_plot(mk_df(ord_func, ps_func), ord_func$values$Relative_eig, paste(compartment, "- Functional (Level2)")))
+}
+
+ordination_plots <- setNames(lapply(sample_types, plot_ordination_pair), sample_types)
+for (ct in sample_types) {
+  ggsave(file.path(OUT_DIR, sprintf("ordination_%s.png", ct)),
+         ordination_plots[[ct]]$taxo + ordination_plots[[ct]]$func, width = 12, height = 6.5, dpi = 300)
+}                                                                                                                              # ---- Figure S4 ----
+
+# ---- Procrustes overlay (shape = configuration, colour = treatment) ----
+plot_procrustes_overlay <- function(procr_obj, meta_lookup, id_col = "pair_id",
+                                    label_A = "A", label_B = "B",
+                                    title = "Procrustes overlay", subtitle = NULL) {
+  X    <- as.data.frame(procr_obj$X);    colnames(X)    <- c("X", "Y")
+  Yrot <- as.data.frame(procr_obj$Yrot); colnames(Yrot) <- c("X", "Y")
+  ids  <- rownames(procr_obj$X)
+  X[[id_col]]    <- ids; X$type    <- label_A
+  Yrot[[id_col]] <- ids; Yrot$type <- label_B
+  
+  long_df <- merge(rbind(X, Yrot), meta_lookup, by = id_col)
+  long_df$type <- factor(long_df$type, levels = c(label_A, label_B))
+  scores_df <- merge(data.frame(id = ids, X = X$X, Y = X$Y, Xend = Yrot$X, Yend = Yrot$Y),
+                     meta_lookup, by.x = "id", by.y = id_col)
+  rot <- procr_obj$rotation
+  
+  ggplot(long_df, aes(x = X, y = Y)) +
+    geom_hline(yintercept = 0, color = "grey60") + geom_vline(xintercept = 0, color = "grey60") +
+    geom_segment(data = scores_df, aes(x = X, y = Y, xend = Xend, yend = Yend),
+                 arrow = arrow(length = unit(0.1, "cm")), color = "grey50", inherit.aes = FALSE) +
+    geom_point(size = 4, stroke = 1.2, aes(shape = type, colour = treatment)) +
+    stat_ellipse(aes(colour = treatment), linewidth = 0.5) +
+    scale_color_manual(values = colors_ftc, labels = fer_labels, name = "Fertilization regime") +
+    scale_shape_manual(values = c(21, 22)) +
+    geom_abline(slope = rot[2, 1] / rot[1, 1], intercept = 0, color = "blue", linetype = "dashed") +
+    geom_abline(slope = rot[2, 2] / rot[1, 2], intercept = 0, color = "blue", linetype = "dashed") +
+    theme_bw(base_size = 12) +
+    theme(legend.position = "bottom", legend.box = "vertical",
+          plot.margin = ggplot2::margin(5, 5, 5, 5),
+          axis.title.x = element_text(margin = ggplot2::margin(t = 10), size = 12),
+          axis.title.y = element_text(margin = ggplot2::margin(r = 10), size = 12)) +
+    labs(title = title, subtitle = subtitle, x = "Axis 1", y = "Axis 2", shape = "",
+         colour = "Fertilization regime")
+}                                                                                                                              # ---- Figure S5 ----
+
+meta_pair_lookup <- metadata %>% distinct(pair_id, treatment)
+
+overlay_plots_taxo_func <- setNames(lapply(names(proc_taxo_func_list), function(ct) {
+  row <- procrustes_taxo_func_df %>% filter(compartment == ct)
+  plot_procrustes_overlay(proc_taxo_func_list[[ct]]$protest, meta_pair_lookup,
+                          label_A = "Taxonomic", label_B = "Functional",
+                          title = paste0(ct, ": Taxonomic \u2192 Functional"),
+                          subtitle = fmt_subtitle(row$m2, row$r2, row$p_raw, row$p_BH))
+}), names(proc_taxo_func_list))
+
+wrap_plots(overlay_plots_taxo_func, ncol = 3) + plot_layout(guides = "collect") & theme(legend.position = "bottom")
+
+## =============================================================================
+## 8. PROCRUSTES: FUNCTIONAL CROSS-COMPARTMENT
+## =============================================================================
+run_procrustes_suite_func <- function(compartments_subset, treatment_filter = NULL,
+                                      plot_round_treatment = NULL, min_n = 8) {
+  ord_mats <- lapply(physeq_func_list_paired[compartments_subset], function(ps) {
+    ordinate(ps, method = "PCoA", distance = "euclidean")$vectors[, 1:2]
+  })
+  combos <- combn(compartments_subset, 2)
+  tests <- apply(combos, 2, function(x) {
+    common <- intersect(rownames(ord_mats[[x[1]]]), rownames(ord_mats[[x[2]]]))
+    if (!is.null(treatment_filter)) {
+      common <- intersect(common, names(plot_round_treatment)[plot_round_treatment == treatment_filter])
+    }
+    if (length(common) < 4) return(NULL)
+    if (length(common) < min_n) warning(paste(x, collapse = "_vs_"), " [", treatment_filter, "]: only ",
+                                        length(common), " shared samples -- treat descriptively.")
+    list(n = length(common),
+         protest = protest(ord_mats[[x[1]]][common, ], ord_mats[[x[2]]][common, ], permutations = 999))
+  })
+  names(tests) <- apply(combos, 2, paste, collapse = "_vs_")
+  tests[!sapply(tests, is.null)]
+}
+
+plot_round_treatment <- setNames(as.character(metadata$treatment[!duplicated(metadata$pair_id)]),
+                                 as.character(metadata$pair_id[!duplicated(metadata$pair_id)]))
+
+proc_tests_func_all <- run_procrustes_suite_func(compartments_full)
+proc_tests_func_by_treatment <- setNames(lapply(fer_treatment, function(tr)
+  run_procrustes_suite_func(compartments_full, treatment_filter = tr,
+                            plot_round_treatment = plot_round_treatment)), fer_treatment)
+
+func_proc_to_df <- function(tests, tr) {
+  bind_rows(lapply(names(tests), function(nm) {
+    r <- tests[[nm]]
+    data.frame(pair = nm, treatment = tr, n = r$n, m2 = r$protest$ss, r = r$protest$t0,
+               r2 = r$protest$t0^2, p_raw = r$protest$signif)
+  }))
+}
+
+cross_compartment_df <- bind_rows(
+  func_proc_to_df(proc_tests_func_all, "All"),
+  bind_rows(lapply(names(proc_tests_func_by_treatment), function(tr)
+    func_proc_to_df(proc_tests_func_by_treatment[[tr]], tr))))
+cross_compartment_df$p_BH <- p.adjust(cross_compartment_df$p_raw, method = "BH")
+write.csv(cross_compartment_df, file.path(OUT_DIR, "cross_compartment_functional_procrustes.csv"), row.names = FALSE)
+
+cross_compartment_df <- cross_compartment_df %>%
+  mutate(sig = case_when(p_BH < 0.001 ~ "***", p_BH < 0.01 ~ "**", p_BH < 0.05 ~ "*", TRUE ~ "")) %>%
+  separate(pair, into = c("compartment_1", "compartment_2"), sep = "_vs_", remove = FALSE) %>%
+  mutate(compartment_1 = factor(compartment_1, levels = c("Soil", "Rhizosphere")),
+         compartment_2 = factor(compartment_2, levels = c("Rhizosphere", "Endosphere")),
+         treatment     = factor(treatment, levels = c("All", treatment_levels)))
+
+cross_compartment_df %>%
+  filter(treatment != "All") %>%
+  ggplot(aes(x = compartment_2, y = r, color = treatment)) +
+  geom_hline(yintercept = 0.8, color = "black", linetype = "dashed", linewidth = 0.5, alpha = 0.5) +
+  geom_point(position = position_dodge(width = 0.6), aes(size = m2), shape = 21, stroke = 2) +
+  geom_text(aes(label = sig), position = position_dodge(width = 0.6),
+            vjust = -0.5, size = 5, color = "black", fontface = "bold") +
+  facet_grid(compartment_1 ~ treatment, scales = "free_y", space = "free_y",
+             labeller = as_labeller(c(Control = "Control", Biogas = "Biogas digestate",
+                                      Cow = "Cow/horse manure", Pig = "Pig slurry",
+                                      Soil = "Soil", Rhizosphere = "Rhizosphere"))) +
+  scale_color_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime") +
+  labs(x = "Comparison", y = "Procrustes correlation (r)", size = "m2") +
+  coord_flip() +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom", plot.margin = ggplot2::margin(5, 5, 5, 5),
+        axis.title.x = element_text(margin = ggplot2::margin(t = 10), size = 12),
+        axis.title.y = element_text(margin = ggplot2::margin(r = 10), size = 12))
+
+overlay_plots_cross_compartment <- setNames(lapply(names(proc_tests_func_all), function(nm) {
+  g <- strsplit(nm, "_vs_")[[1]]
+  row <- cross_compartment_df %>% filter(pair == nm, treatment == "All")
+  plot_procrustes_overlay(proc_tests_func_all[[nm]]$protest, meta_pair_lookup,
+                          label_A = g[1], label_B = g[2], title = paste0(g[1], " \u2192 ", g[2]),
+                          subtitle = fmt_subtitle(row$m2, row$r2, row$p_raw, row$p_BH))
+}), names(proc_tests_func_all))
+
+wrap_plots(overlay_plots_cross_compartment, ncol = 3) + plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+# ---- family-wise p-value audit ----
+all_pvals <- bind_rows(
+  adonis_summary_df %>% filter(!term %in% c("Residual", "Total")) %>%
+    transmute(family = "Level2_adonis", term, compartment, p = `Pr(>F)`),
+  level3_summary_df %>% filter(!term %in% c("Residual", "Total")) %>%
+    transmute(family = "Level3_curated_adonis", term, compartment, p = `Pr(>F)`),
+  procrustes_taxo_func_df %>% transmute(family = "Procrustes_taxo_vs_func", term = compartment, compartment, p = p_raw),
+  cross_compartment_df %>% transmute(family = "Procrustes_cross_compartment", term = pair,
+                                     compartment = as.character(treatment), p = p_raw))
+all_pvals$p_BH_global <- p.adjust(all_pvals$p, method = "BH")
+write.csv(all_pvals, file.path(OUT_DIR, "all_pvalues_BH_corrected.csv"), row.names = FALSE)
+
+## =============================================================================
+## 9. SEM: COMMUNITY COMPOSITION + FUNCTION
+## =============================================================================
+sem_compartments <- sample_types
+
+build_axis_table <- function(axis_num) {
+  taxo_per_type <- lapply(sem_compartments, function(tp) {
+    ps <- physeq_list_paired[[tp]]
+    ord <- ordinate(ps, method = "PCoA", distance = pick_taxo_distance(ps))
+    data.frame(pair_id = rownames(ord$vectors), axis = ord$vectors[, axis_num]) %>%
+      rename(!!paste0(tolower(tp), "_axis_taxo", axis_num) := axis)
+  })
+  func_per_type <- lapply(sem_compartments, function(tp) {
+    ps <- physeq_func_list_paired[[tp]]
+    ord <- ordinate(ps, method = "PCoA", distance = "euclidean")
+    data.frame(pair_id = rownames(ord$vectors), axis = ord$vectors[, axis_num]) %>%
+      rename(!!paste0(tolower(tp), "_axis_func", axis_num) := axis)
+  })
+  reduce(c(taxo_per_type, func_per_type), full_join, by = "pair_id") %>%
+    left_join(pca_export %>% select(pair_id, nutrient_PC1_macro, plot, treatment), by = "pair_id")
+}
+
+sem_table_ax1 <- build_axis_table(1)
+sem_table_ax2 <- build_axis_table(2)
+# dataset-specific: rows 34:39 were removed in the original analysis -- check before running
+sem_table_ax1 <- sem_table_ax1[-(34:39), ]
+sem_table_ax2 <- sem_table_ax2[-(34:39), ]
+
+run_sem_func_ax1 <- function(df) {
+  psem(
+    lme4::lmer(nutrient_PC1_macro ~ treatment + (1 | plot), data = df),
+    lme4::lmer(soil_axis_taxo1 ~ treatment + nutrient_PC1_macro + (1 | plot), data = df),
+    lme4::lmer(soil_axis_func1 ~ treatment + nutrient_PC1_macro + soil_axis_taxo1 + (1 | plot), data = df),
+    lme4::lmer(rhizosphere_axis_taxo1 ~ soil_axis_taxo1 + (1 | plot), data = df),
+    lme4::lmer(rhizosphere_axis_func1 ~ rhizosphere_axis_taxo1 + soil_axis_func1 + (1 | plot), data = df),
+    lme4::lmer(endosphere_axis_taxo1 ~ soil_axis_taxo1 + rhizosphere_axis_taxo1 + (1 | plot), data = df),
+    lme4::lmer(endosphere_axis_func1 ~ endosphere_axis_taxo1 + soil_axis_func1 + rhizosphere_axis_func1 + (1 | plot), data = df),
+    lm(earthworm_axis_taxo1 ~ soil_axis_taxo1 + endosphere_axis_taxo1, na.action = na.exclude, data = df),
+    lm(earthworm_axis_func1 ~ earthworm_axis_taxo1 + soil_axis_func1, na.action = na.exclude, data = df),
+    lm(vole_axis_taxo1 ~ treatment + endosphere_axis_taxo1, na.action = na.exclude, data = df),
+    lm(vole_axis_func1 ~ vole_axis_taxo1 + endosphere_axis_func1, na.action = na.exclude, data = df),
+    lm(flower_axis_taxo1 ~ endosphere_axis_taxo1, na.action = na.exclude, data = df),
+    lm(flower_axis_func1 ~ flower_axis_taxo1 + endosphere_axis_func1, na.action = na.exclude, data = df),
+    bumblebee_axis_taxo1 %~~% flower_axis_taxo1,
+    bumblebee_axis_func1 %~~% flower_axis_func1,
+    data = df)
+}
+run_sem_func_ax2 <- function(df) {
+  psem(
+    lme4::lmer(nutrient_PC1_macro ~ treatment + (1 | plot), data = df),
+    lme4::lmer(soil_axis_taxo2 ~ treatment + nutrient_PC1_macro + (1 | plot), data = df),
+    lme4::lmer(soil_axis_func2 ~ treatment + nutrient_PC1_macro + soil_axis_taxo2 + (1 | plot), data = df),
+    lme4::lmer(rhizosphere_axis_taxo2 ~ soil_axis_taxo2 + (1 | plot), data = df),
+    lme4::lmer(rhizosphere_axis_func2 ~ rhizosphere_axis_taxo2 + soil_axis_func2 + (1 | plot), data = df),
+    lme4::lmer(endosphere_axis_taxo2 ~ soil_axis_taxo2 + rhizosphere_axis_taxo2 + (1 | plot), data = df),
+    lme4::lmer(endosphere_axis_func2 ~ endosphere_axis_taxo2 + soil_axis_func2 + rhizosphere_axis_func2 + (1 | plot), data = df),
+    lm(earthworm_axis_taxo2 ~ soil_axis_taxo2 + endosphere_axis_taxo2, na.action = na.exclude, data = df),
+    lm(earthworm_axis_func2 ~ earthworm_axis_taxo2 + soil_axis_func2, na.action = na.exclude, data = df),
+    lm(vole_axis_taxo2 ~ treatment + endosphere_axis_taxo2, na.action = na.exclude, data = df),
+    lm(vole_axis_func2 ~ vole_axis_taxo2 + endosphere_axis_func2, na.action = na.exclude, data = df),
+    lm(flower_axis_taxo2 ~ endosphere_axis_taxo2, na.action = na.exclude, data = df),
+    lm(flower_axis_func2 ~ flower_axis_taxo2 + endosphere_axis_func2, na.action = na.exclude, data = df),
+    bumblebee_axis_taxo2 %~~% flower_axis_taxo2,
+    bumblebee_axis_func2 %~~% flower_axis_func2,
+    data = df)
+}
+sem_func1 <- run_sem_func_ax1(sem_table_ax1); summary(sem_func1)
+sem_func2 <- run_sem_func_ax2(sem_table_ax2); summary(sem_func2)
+
+summary(sem_func1)
+summary(sem_func2)
+## =============================================================================
+## 10. FUNCTIONAL REDUNDANCY (Soil / Rhizosphere / Endosphere)
+## =============================================================================
+N_PERM <- 4999
+
+# ---- MAG-level traits ----
+primary   <- read.delim(file.path(KEGG_DIR_FR, "MAG_module_completeness_PRIMARY.tsv"),   row.names = 1, check.names = FALSE)
+secondary <- read.delim(file.path(KEGG_DIR_FR, "MAG_module_completeness_SECONDARY.tsv"), row.names = 1, check.names = FALSE)
+ko_trait  <- read.delim(file.path(KEGG_DIR_FR, "MAG_KO_trait_fraction.tsv"),            row.names = 1, check.names = FALSE)
+
+shared_trait_mags <- Reduce(intersect, list(rownames(primary), rownames(secondary), rownames(ko_trait)))
+primary   <- primary[shared_trait_mags, , drop = FALSE]
+secondary <- secondary[shared_trait_mags, , drop = FALSE]
+ko_trait  <- ko_trait[shared_trait_mags, , drop = FALSE]
+
+primary01   <- primary / 100
+secondary01 <- secondary / 100
+Q_traits    <- cbind(primary01, secondary01, ko_trait)
+
+# ---- trait groups ----
+primary_group <- c(rep("Carbon", 6), rep("Nitrogen", 7), rep("Sulfur", 6), rep("DMSP", 4))
+stopifnot(length(primary_group) == ncol(primary01))
+names(primary_group) <- colnames(primary01)
+secondary_group <- setNames(rep("Secondary_metabolism", ncol(secondary01)), colnames(secondary01))
+ko_group <- case_when(
+  grepl("P_transport|Phosphonate|PhoBR", colnames(ko_trait)) ~ "P_acquisition",
+  grepl("NtrBC|Ammonium|Nitrate|Urea", colnames(ko_trait)) ~ "N_acquisition",
+  grepl("amino|peptide|Glutamine", colnames(ko_trait), ignore.case = TRUE) ~ "Organic_N",
+  grepl("sugar|Maltose|Ribose|Arabinose", colnames(ko_trait), ignore.case = TRUE) ~ "Carbon_acquisition",
+  grepl("Chemotaxis|Flagellar", colnames(ko_trait)) ~ "Colonization",
+  grepl("AI2|LuxS", colnames(ko_trait)) ~ "Communication",
+  TRUE ~ "Other")
+names(ko_group) <- colnames(ko_trait)
+trait_groups <- c(primary_group, secondary_group, ko_group)
+
+# ---- samples: Soil / Rhizosphere / Endosphere ----
+KEEP_TYPES  <- c("Soil", "Rhizosphere", "Endosphere")
+physeq_func <- prune_samples(sample_data(physeq2492)$type %in% KEEP_TYPES, physeq2492)
+physeq_func <- prune_taxa(taxa_sums(physeq_func) > 0, physeq_func)
+
+meta <- data.frame(sample_data(physeq_func), check.names = FALSE)
+meta$SampleID <- rownames(meta)
+meta <- meta %>%
+  mutate(Compartment = factor(type, levels = KEEP_TYPES),
+         treatment   = factor(treatment, levels = treatment_levels),
+         pair_id     = paste(plot, sampling_round, sep = "_")) %>%
+  left_join(pca_export %>% select(pair_id, nutrient_PC1_macro), by = "pair_id")
+table(meta$Compartment, meta$treatment)
+
+# ---- abundance matrix L (samples x MAGs) aligned with traits Q (MAGs x traits) ----
+mag_ab <- as(otu_table(physeq_func), "matrix")
+if (!taxa_are_rows(physeq_func)) mag_ab <- t(mag_ab)
+shared_mags <- intersect(rownames(mag_ab), rownames(Q_traits))
+L <- t(mag_ab[shared_mags, , drop = FALSE])
+Q <- as.matrix(Q_traits[shared_mags, , drop = FALSE])
+stopifnot(identical(colnames(L), rownames(Q)))
+L[is.na(L)] <- 0
+
+represented_abundance_df <- tibble(SampleID = rownames(L), represented_abundance = rowSums(L)) %>%
+  left_join(meta %>% select(SampleID, Compartment, treatment), by = "SampleID")
+write.table(represented_abundance_df, file.path(OUT_DIR, "functional_MAG_abundance_coverage.tsv"),
+            sep = "\t", row.names = FALSE, quote = FALSE)
+
+# renormalise within the function-annotated MAG subset (for CWM)
+L_rel <- sweep(L, 1, rowSums(L), "/")
+L_rel[!is.finite(L_rel)] <- 0
+Q_clean <- Q; Q_clean[is.na(Q_clean)] <- 0
+CWM <- L_rel %*% Q_clean
+
+# ---- redundancy metrics ----
+MODULE_THRESHOLD   <- 0.50
+KO_TRAIT_THRESHOLD <- 0.50
+
+primary_clean   <- replace(primary01,   is.na(primary01),   0)
+secondary_clean <- replace(secondary01, is.na(secondary01), 0)
+ko_clean        <- replace(ko_trait,    is.na(ko_trait),    0)
+
+functional_presence <- cbind(primary_clean >= MODULE_THRESHOLD,
+                             secondary_clean >= MODULE_THRESHOLD,
+                             ko_clean >= KO_TRAIT_THRESHOLD) * 1
+functional_presence <- as.matrix(functional_presence[shared_mags, , drop = FALSE])
+
+FR_MAG_count <- ((L > 0) * 1) %*% functional_presence
+FR_abundance <- L_rel %*% functional_presence
+
+effective_redundancy <- function(x, carrier) {
+  x <- x[carrier == 1 & is.finite(x) & x > 0]
+  if (!length(x)) return(0)
+  p <- x / sum(x)
+  exp(-sum(p * log(p)))
+}
+FR_effective <- matrix(0, nrow = nrow(L), ncol = ncol(functional_presence),
+                       dimnames = list(rownames(L), colnames(functional_presence)))
+for (j in seq_len(ncol(functional_presence))) {
+  FR_effective[, j] <- apply(L, 1, effective_redundancy, carrier = functional_presence[, j])
+}
+
+threshold_summary <- map_dfr(c(0.50, 0.75, 0.90, 1.00), \(threshold) {
+  x <- (primary_clean >= threshold) * 1
+  tibble(threshold = threshold,
+         mean_modules_per_MAG = mean(rowSums(x)), median_modules_per_MAG = median(rowSums(x)),
+         mean_MAGs_per_module = mean(colSums(x)), median_MAGs_per_module = median(colSums(x)))
+})
+threshold_summary
+
+to_long <- function(x, metric) {
+  as.data.frame(x, check.names = FALSE) %>%
+    rownames_to_column("SampleID") %>%
+    pivot_longer(-SampleID, names_to = "module", values_to = "value") %>%
+    mutate(module_group = trait_groups[module],
+           module_id    = sub(":.*$", "", module),
+           module_name  = sub("^[^:]+:\\s*", "", module),
+           metric = metric) %>%
+    left_join(meta %>% select(SampleID, Compartment, treatment), by = "SampleID")
+}
+FR_count_df     <- to_long(FR_MAG_count, "MAG_count")
+FR_abundance_df <- to_long(FR_abundance, "Carrier_abundance")
+FR_effective_df <- to_long(FR_effective, "Effective_redundancy")
+
+FR_primary <- FR_effective_df %>% filter(module %in% colnames(primary01))
+
+p_FR_primary <- ggplot(FR_primary, aes(x = Compartment, y = value, fill = treatment)) +
+  geom_boxplot(outlier.shape = NA, position = position_dodge(width = 0.75), width = 0.65) +
+  geom_point(aes(colour = treatment), position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.75),
+             alpha = 0.45, size = 1) +
+  facet_grid(module_group ~ module_id, scales = "free_y", space = "free_x") +
+  scale_fill_manual(values = colors_fer) + scale_colour_manual(values = colors_fer) +
+  labs(x = NULL, y = "Effective functional redundancy", fill = "Treatment", colour = "Treatment") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        strip.text.x = element_text(angle = 90, size = 7), strip.text.y = element_text(face = "bold"))
+p_FR_primary
+
+# ---- CWM: global tests ----
+common_CWM <- intersect(rownames(CWM), meta$SampleID)
+CWM_test <- CWM[common_CWM, , drop = FALSE]
+meta_CWM <- meta %>% filter(SampleID %in% common_CWM) %>% slice(match(common_CWM, SampleID))
+stopifnot(identical(rownames(CWM_test), meta_CWM$SampleID))
+CWM_test <- CWM_test[, apply(CWM_test, 2, \(x) sd(x, na.rm = TRUE) > 0), drop = FALSE]
+
+CWM_adonis <- adonis2(CWM_test ~ Compartment * treatment, data = meta_CWM,
+                      method = "euclidean", permutations = N_PERM, by = "margin")
+CWM_adonis
+
+keep_macro <- !is.na(meta_CWM$nutrient_PC1_macro)
+CWM_adonis_macro <- adonis2(CWM_test[keep_macro, , drop = FALSE] ~ nutrient_PC1_macro + Compartment * treatment,
+                            data = meta_CWM[keep_macro, ], method = "euclidean",
+                            permutations = N_PERM, by = "margin")
+CWM_adonis_macro
+
+CWM_disp <- betadisper(dist(CWM_test, method = "euclidean"),
+                       interaction(meta_CWM$Compartment, meta_CWM$treatment, drop = TRUE))
+permutest(CWM_disp, permutations = N_PERM)
+
+CWM_pca <- prcomp(CWM_test, center = TRUE, scale. = TRUE)
+CWM_var <- 100 * CWM_pca$sdev^2 / sum(CWM_pca$sdev^2)
+CWM_scores <- as.data.frame(CWM_pca$x[, 1:2]) %>% rownames_to_column("SampleID") %>%
+  left_join(meta_CWM, by = "SampleID")
+ggplot(CWM_scores, aes(PC1, PC2, colour = treatment, shape = Compartment)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_colour_manual(values = colors_fer) +
+  labs(x = paste0("PC1 (", round(CWM_var[1], 1), "%)"), y = paste0("PC2 (", round(CWM_var[2], 1), "%)")) +
+  theme_bw()
+
+# ---- CWM: per-trait mixed models ----
+CWM_long <- as.data.frame(CWM_test, check.names = FALSE) %>%
+  rownames_to_column("SampleID") %>%
+  pivot_longer(-SampleID, names_to = "trait", values_to = "CWM") %>%
+  mutate(module_group = trait_groups[trait]) %>%
+  left_join(meta_CWM %>% select(SampleID, Compartment, treatment, plot, nutrient_PC1_macro), by = "SampleID")
+
+CWM_stats <- CWM_long %>%
+  group_by(module_group, trait) %>%
+  group_modify(~ broom.mixed::tidy(lmer(CWM ~ Compartment * treatment + (1 | plot), data = .x))) %>%
+  ungroup() %>%
+  mutate(p_adj = p.adjust(p.value, method = "BH"))
+
+# ---- redundancy: per-module and global tests ----
+test_FR <- function(df, metric_name) {
+  df %>% filter(!is.na(value), !is.na(Compartment), !is.na(treatment)) %>%
+    group_by(module_group, module) %>%
+    group_modify(~ broom::tidy(lm(value ~ Compartment * treatment, data = .x))) %>%
+    ungroup() %>%
+    mutate(metric = metric_name, p_adj = p.adjust(p.value, method = "BH"))
+}
+FR_stats_all <- bind_rows(test_FR(FR_effective_df, "Effective_redundancy"),
+                          test_FR(FR_count_df, "MAG_count"),
+                          test_FR(FR_abundance_df, "Carrier_abundance"))
+
+common_FR <- intersect(rownames(FR_effective), meta$SampleID)
+FR_effective_test <- FR_effective[common_FR, , drop = FALSE]
+meta_FR <- meta %>% filter(SampleID %in% common_FR) %>% slice(match(common_FR, SampleID))
+
+FR_global <- adonis2(FR_effective_test ~ Compartment * treatment, data = meta_FR,
+                     method = "euclidean", permutations = N_PERM, by = "margin")
+FR_global
+
+keep_macro_FR <- !is.na(meta_FR$nutrient_PC1_macro)
+FR_global_macro <- adonis2(FR_effective_test[keep_macro_FR, , drop = FALSE] ~ nutrient_PC1_macro + Compartment * treatment,
+                           data = meta_FR[keep_macro_FR, ], method = "euclidean",
+                           permutations = N_PERM, by = "margin")
+FR_global_macro
+
+# ---- DRQ decomposition (Ricotta et al.) ----
+Q_drq <- Q; Q_drq[is.na(Q_drq)] <- 0
+Q_drq <- Q_drq[, apply(Q_drq, 2, sd) > 0, drop = FALSE]
+Dfun  <- as.matrix(daisy(Q_drq, metric = "gower"))[colnames(L_rel), colnames(L_rel)]
+
+calc_DRQ <- function(p, Dfun) {
+  p[is.na(p)] <- 0
+  if (sum(p) == 0) return(c(D = NA, R = NA, Q = NA))
+  p <- p / sum(p)
+  D <- sum(p^2)
+  Qrao <- as.numeric(t(p) %*% Dfun %*% p)
+  c(D = D, R = max(0, 1 - D - Qrao), Q = Qrao)
+}
+
+DRQ <- t(apply(L_rel, 1, calc_DRQ, Dfun = Dfun)) %>%
+  as.data.frame() %>% rownames_to_column("SampleID") %>%
+  left_join(meta %>% select(SampleID, Compartment, treatment, nutrient_PC1_macro, plot, sampling_round),
+            by = "SampleID")
+summary(DRQ$D + DRQ$R + DRQ$Q)   # should be ~1
+
+
+# ---- FIGURE A: DRQ ternary + family composition of primary-module MAGs ----
+library(ggtern)   # masks ggplot2; see README
+library(magrittr)
+p_DRQ <- ggtern(DRQ, aes(x = D, y = R, z = Q, colour = treatment)) +
+  geom_point(size = 2.6, alpha = 0.75) +
+  facet_wrap(~ Compartment, nrow = 1) +
+  labs(x = "D", y = "R", z = "Q") +
+  scale_color_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime") +
+  theme_bw() + theme(legend.position = "bottom", strip.text = element_text(face = "bold"))
+p_DRQ
+
+phy_primary <- phyloseq::prune_taxa(intersect(phyloseq::taxa_names(physeq2492), rownames(primary)), physeq2492)
+phy_primary <- phyloseq::prune_samples(phyloseq::sample_data(phy_primary)$type %in% KEEP_TYPES, phy_primary)
+A <- as(phyloseq::otu_table(phy_primary), "matrix"); if (!phyloseq::taxa_are_rows(phy_primary)) A <- t(A)
+
+tax <- as.data.frame(phyloseq::tax_table(phy_primary), stringsAsFactors = FALSE)
+tax$MAG_id <- rownames(tax)
+tax$family[is.na(tax$family) | tax$family == ""] <- "Unclassified"
+
+family_plot <- as.data.frame(A) %>% tibble::rownames_to_column("MAG_id") %>%
+  tidyr::pivot_longer(-MAG_id, names_to = "SampleID", values_to = "abundance") %>%
+  dplyr::left_join(tax %>% dplyr::select(MAG_id, family), by = "MAG_id") %>%
+  dplyr::left_join(meta %>% dplyr::select(SampleID, Compartment, treatment), by = "SampleID") %>%
+  dplyr::group_by(SampleID, Compartment, treatment, family) %>%
+  dplyr::summarise(abundance = sum(abundance, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::group_by(Compartment, treatment, family) %>%
+  dplyr::summarise(abundance = mean(abundance, na.rm = TRUE), .groups = "drop")
+
+library(RColorBrewer)
+family_cols_A <- setNames(colorRampPalette(brewer.pal(8, "Dark2"))(length(unique(family_plot$family))),
+                          sort(unique(family_plot$family)))
+
+p_family_A <- ggplot(family_plot, aes(x = treatment, y = abundance, fill = family)) +
+  geom_col(position = "fill", width = 0.8) +
+  facet_wrap(~ Compartment, nrow = 1) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = family_cols_A, na.value = "grey90", guide = family_guide) +
+  labs(x = NULL, y = "Relative contribution", fill = "Family") +
+  theme_bw() +
+  theme(legend.position = "bottom", legend.text = element_text(size = 6),
+        legend.title = element_text(size = 7), strip.text = element_text(face = "bold")) +
+  coord_flip()
+
+Figure_A <- p_DRQ / p_family_A + plot_layout(heights = c(1.25, 0.5))
+Figure_A
+
+
+# ---- FIGURE B: CWM PCA + PERMANOVA + dispersion per compartment ----
+run_CWM_compartment <- function(compartment_name) {
+  ids <- meta_CWM$SampleID[meta_CWM$Compartment == compartment_name]
+  X <- CWM_test[ids, , drop = FALSE]
+  m <- meta_CWM %>% dplyr::filter(SampleID %in% ids) %>% dplyr::slice(match(ids, SampleID))
+  X <- X[, apply(X, 2, sd, na.rm = TRUE) > 0, drop = FALSE]
+  
+  ord <- prcomp(X, center = TRUE, scale. = TRUE)
+  variance <- 100 * ord$sdev^2 / sum(ord$sdev^2)
+  scores <- as.data.frame(ord$x[, 1:2]) %>% tibble::rownames_to_column("SampleID") %>%
+    dplyr::left_join(m %>% dplyr::select(SampleID, treatment, nutrient_PC1_macro), by = "SampleID")
+  
+  if (compartment_name == "Soil") {
+    perm <- adonis2(X ~ nutrient_PC1_macro + treatment, data = m, method = "euclidean",
+                    permutations = 4999, by = "margin")
+    perm_label <- paste0("Treatment: R\u00b2=", round(perm["treatment", "R2"], 3),
+                         ", P=", signif(perm["treatment", "Pr(>F)"], 2),
+                         "\nMacro-PC1: R\u00b2=", round(perm["nutrient_PC1_macro", "R2"], 3),
+                         ", P=", signif(perm["nutrient_PC1_macro", "Pr(>F)"], 2))
+  } else {
+    perm <- vegan::adonis2(X ~ treatment, data = m, method = "euclidean", permutations = 4999)
+    perm_label <- paste0("Treatment: R\u00b2=", round(perm$R2[1], 3), ", P=", signif(perm$`Pr(>F)`[1], 2))
+  }
+  
+  bd_test <- permutest(betadisper(dist(X, method = "euclidean"), m$treatment), permutations = 4999)
+  disp_P  <- bd_test$tab["Groups", "Pr(>F)"]
+  
+  p <- ggplot(scores, aes(PC1, PC2, colour = treatment)) +
+    geom_point(size = 3, alpha = 0.8) +
+    stat_ellipse(aes(group = treatment), level = 0.68, linewidth = 0.6) +
+    labs(title = compartment_name, subtitle = paste0(perm_label, "\nDispersion P=", signif(disp_P, 2)),
+         x = paste0("PC1 (", round(variance[1], 1), "%)"), y = paste0("PC2 (", round(variance[2], 1), "%)")) +
+    scale_color_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime") +
+    theme_bw() + theme(legend.position = "bottom", plot.subtitle = element_text(size = 8))
+  
+  list(plot = p, pca = ord, permanova = perm, dispersion = bd_test)
+}
+
+B_soil  <- run_CWM_compartment("Soil")
+B_rhizo <- run_CWM_compartment("Rhizosphere")
+B_endo  <- run_CWM_compartment("Endosphere")
+
+Figure_B <- B_soil$plot + B_rhizo$plot + B_endo$plot +
+  plot_layout(nrow = 1, guides = "collect") & theme(legend.position = "bottom")
+Figure_B
+
+Figure_B1 <- p_DRQ / p_family_A / Figure_B + plot_layout(heights = c(1.25, 0.5, 1.25))
+Figure_B1
+
+# ---- FIGURE C: redundancy metrics ----
+p_FR <- ggplot(FR_summary, aes(x = Compartment, y = value, fill = treatment)) +
+  geom_boxplot(position = position_dodge(width = 0.78), width = 0.68, outlier.shape = NA) +
+  facet_grid(metric ~ ., scales = "free") +
+  scale_fill_manual(values = colors_fer, labels = fer_labels, name = "Fertilization regime") +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(strip.placement = "outside", strip.text.y.right = element_text(angle = 0, face = "bold"),
+        legend.position = "bottom")
+p_FR
+
+## =============================================================================
+## 11. MAASLIN3 + FUNCTIONAL REDUNDANCY
+## =============================================================================
+# requires: top25_plot_df (Section 3); Q_traits, L, meta, FR_primary, FR_effective (Section 10)
+MAG_resp <- top25_plot_df %>%
+  filter(compartment %in% KEEP_TYPES) %>%
+  mutate(compartment  = factor(compartment, levels = KEEP_TYPES),
+         value        = factor(value, levels = c("Biogas", "Cow", "Pig")),
+         final_status = case_when(plot_status  %in% c("Winner", "Loser") ~ as.character(plot_status),
+                                  plot_status2 %in% c("Winner", "Loser") ~ plot_status2,
+                                  TRUE ~ "Neutral"),
+         final_status = factor(final_status, levels = c("Loser", "Neutral", "Winner")))
+table(MAG_resp$compartment, MAG_resp$value, MAG_resp$final_status)
+
+# functional PCA of MAG trait profiles
+Q_fig6  <- as.data.frame(Q_traits) %>% rownames_to_column("feature")
+overlap <- intersect(unique(MAG_resp$feature), Q_fig6$feature)
+MAG_resp <- MAG_resp %>% filter(feature %in% overlap)
+Q_fig6 <- Q_fig6 %>% filter(feature %in% overlap) %>% column_to_rownames("feature")
+Q_fig6[is.na(Q_fig6)] <- 0
+Q_fig6 <- Q_fig6[, apply(Q_fig6, 2, sd, na.rm = TRUE) > 0, drop = FALSE]
+
+Q_pca <- prcomp(Q_fig6, center = TRUE, scale. = TRUE)
+Q_var <- 100 * Q_pca$sdev^2 / sum(Q_pca$sdev^2)
+MAG_function <- as.data.frame(Q_pca$x[, 1:2]) %>% rownames_to_column("feature") %>%
+  rename(Functional_PC1 = PC1, Functional_PC2 = PC2)
+
+MAG_fig6 <- MAG_resp %>% left_join(MAG_function, by = "feature") %>%
+  mutate(fill_col = if_else(sig_flag, as.character(final_status), "NS"))
+
+MAG_labels <- MAG_fig6 %>% filter(sig_flag, final_status != "Neutral") %>%
+  group_by(compartment, value) %>% slice_max(abs(coef), n = 5, with_ties = FALSE) %>% ungroup() %>%
+  mutate(coef_sign = if_else(coef > 0, "Positive", "Negative"))
+
+status_colours <- c(Loser = "#3B78B4", Neutral = "grey60", Winner = "#D95F02")
+fill_colours   <- c(status_colours, NS = "white")
+sign_colours   <- c(Positive = "#1F78B4", Negative = "#E31A1C")
+y_range        <- range(MAG_fig6$coef, na.rm = TRUE)
+
+MAG_PC1_slopes <- MAG_fig6 %>% group_by(compartment, value) %>%
+  group_modify(~ broom::tidy(lm(coef ~ Functional_PC1, data = .x))) %>%
+  filter(term == "Functional_PC1") %>%
+  mutate(p_FDR = p.adjust(p.value, method = "BH")) %>% ungroup()
+MAG_PC1_slopes
+
+label_df <- MAG_PC1_slopes %>%
+  mutate(label = sprintf("BH p = %.4f", p_FDR)) %>%
+  group_by(compartment) %>%
+  mutate(rank = as.integer(factor(value, levels = levels(MAG_fig6$value))),
+         y_pos = y_range[2] - (rank - 1) * (diff(y_range) * 0.06)) %>%
+  ungroup()
+
+p_MAG_function <- ggplot(MAG_fig6, aes(Functional_PC1, coef)) +
+  geom_hline(yintercept = 0, colour = "grey60", linewidth = .4) +
+  geom_point(colour = "grey75", alpha = .3, size = 1.2) +
+  geom_smooth(aes(colour = value), method = "lm", se = TRUE, linewidth = .8, alpha = .10) +
+  scale_color_manual(values = colors_fer, labels = fer_labels[-1], name = "Fertilization regime") +
+  geom_text(data = label_df, aes(x = -Inf, y = y_pos, label = label, colour = value),
+            hjust = -0.05, size = 3, fontface = "italic", show.legend = FALSE, inherit.aes = FALSE) +
+  ggnewscale::new_scale_colour() +
+  geom_point(data = filter(MAG_fig6, sig_flag | final_status != "Neutral"),
+             aes(colour = final_status, fill = fill_col), shape = 21, size = 2.6, stroke = 1, alpha = .9) +
+  scale_colour_manual(values = status_colours, drop = FALSE, name = "Status") +
+  scale_fill_manual(values = fill_colours, guide = "none") +
+  facet_grid(~ compartment, scales = "free_x") +
+  coord_cartesian(ylim = y_range) +
+  labs(x = paste0("MAG functional PC1 (", round(Q_var[1], 1), "%)"), y = "Estimate (log)") +
+  theme_bw() + theme(strip.text = element_text(face = "bold"), legend.position = "bottom")
+
+# side track: labelled Winner/Loser MAGs at their coef
+p_MAG_track <- ggplot(MAG_labels, aes(x = value, y = coef)) +
+  geom_segment(aes(x = as.numeric(value) - .35, xend = as.numeric(value) + .35, yend = coef, colour = coef_sign),
+               linewidth = 1.3) +
+  geom_text_repel(aes(label = species, colour = coef_sign), size = 2.1, direction = "y", nudge_x = .5,
+                  segment.size = .3, max.overlaps = Inf, hjust = 0, show.legend = FALSE) +
+  scale_colour_manual(values = sign_colours, name = "Coef sign") +
+  facet_grid(~ compartment) +
+  coord_cartesian(ylim = y_range, clip = "off") +
+  labs(x = NULL, y = NULL) + theme_bw() +
+  theme(axis.text = element_blank(), axis.ticks = element_blank(), strip.text = element_text(face = "bold"),
+        legend.position = "bottom", plot.margin = margin(5.5, 30, 5.5, 5.5))
+
+p_MAG_function
+p_MAG_function + p_MAG_track + plot_layout(widths = c(3.2, 1))
